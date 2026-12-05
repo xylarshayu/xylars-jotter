@@ -197,9 +197,32 @@ function svg() {
   )
 }
 
+/** favicon.ico for browsers that skip the SVG (Safari): PNG images inside an ICO directory. */
+function ico(pngs) {
+  const head = Buffer.alloc(6 + 16 * pngs.length)
+  head.writeUInt16LE(1, 2)
+  head.writeUInt16LE(pngs.length, 4)
+  let offset = head.length
+  pngs.forEach(([size, png], i) => {
+    const e = 6 + 16 * i
+    head[e] = size % 256
+    head[e + 1] = size % 256
+    head.writeUInt16LE(1, e + 4)
+    head.writeUInt16LE(32, e + 6)
+    head.writeUInt32LE(png.length, e + 8)
+    head.writeUInt32LE(offset, e + 12)
+    offset += png.length
+  })
+  return Buffer.concat([head, ...pngs.map(([, png]) => png)])
+}
+
 const out = new URL("../public/", import.meta.url)
 const native = (size) => size / src.w
 writeFileSync(new URL("icon.svg", out), svg())
+writeFileSync(
+  new URL("favicon.ico", out),
+  ico([16, 32, 48].map((n) => [n, render(n, { scale: native(n), rounded: true })])),
+)
 writeFileSync(new URL("icon-180.png", out), render(180, { scale: native(180), rounded: false }))
 writeFileSync(new URL("icon-192.png", out), render(192, { scale: native(192), rounded: true }))
 writeFileSync(new URL("icon-512.png", out), render(512, { scale: native(512), rounded: true }))

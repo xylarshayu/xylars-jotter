@@ -37,7 +37,7 @@
 
 <nav class="sidebar" aria-label="Channels">
   <div class="brand">
-    <span class="mark" aria-hidden="true"></span>
+    <img class="mark" src="/icon.svg" alt="" width="26" height="26" />
     <span>Xylar's Jotter</span>
   </div>
 
@@ -144,11 +144,8 @@
     padding: 6px 10px 14px;
   }
   .mark {
-    width: 22px;
-    height: 22px;
-    border-radius: 7px;
-    background: var(--accent);
-    box-shadow: inset 0 -6px 0 rgb(255 255 255 / 0.18);
+    flex: none;
+    display: block;
   }
   .list {
     flex: 1;

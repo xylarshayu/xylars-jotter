@@ -581,6 +581,10 @@ class App {
   /** Ends a device session on the server, best effort. Survives the page unloading. */
   #revoke(session: { token: string; deviceId: string } | null): void {
     if (!session) return
+    // A request sent while the page unloads passes through the service worker, and is often lost
+    // on a slow machine. So the worker sends it, in its own lifetime. This one is the fallback
+    // (no worker yet, or an older one); whichever arrives second finds the session ended.
+    navigator.serviceWorker?.controller?.postMessage({ type: "end-session", ...session })
     void fetch(`/device-api/devices/${encodeURIComponent(session.deviceId)}`, {
       method: "DELETE",
       headers: { authorization: `Bearer ${session.token}` },

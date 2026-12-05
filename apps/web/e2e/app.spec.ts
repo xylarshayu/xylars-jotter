@@ -328,7 +328,10 @@ test("pairs a signed-out temporary device with one approval; it stores nothing",
   await page.goto(link)
   await expect(page.getByRole("alert")).toContainText(/expired|already/)
 
-  // Closing or reloading the tab forgets everything and ends its session.
+  // Closing or reloading the tab forgets everything and ends its session, also on a slow machine
+  // (where a request sent by the unloading page itself was often lost).
+  const cdp = await ctx.newCDPSession(laptop)
+  await cdp.send("Emulation.setCPUThrottlingRate", { rate: 6 })
   await laptop.reload()
   await expect(laptop.getByRole("button", { name: "Pair with your phone" })).toBeVisible()
   await expect(async () => {

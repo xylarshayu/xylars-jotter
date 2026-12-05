@@ -8,6 +8,7 @@
  * - /api/attachments/* and /device-api/attachments/*: immutable ciphertext, cache-first (works
  *   offline), except from a temporary device (x-jot-no-store), which leaves nothing behind.
  * - Other /api/*, /device-api/* and /cdn-cgi/* (Access sign-in and logout): always network.
+ * - end-session: a temporary device's closing tab hands its sign-out here, so it isn't lost.
  * - POST /share (Web Share Target): kept in memory until the app takes it.
  *   Shared text is plaintext, so it is never written to storage.
  * - push (ADR-0024): pushes are empty. The notification says only that a question is waiting,
@@ -16,7 +17,7 @@
  */
 const SHELL = "jot-shell-v1"
 const FILES = "jot-files-v1"
-const STATIC = /\.(png|svg|webmanifest)$/
+const STATIC = /\.(png|svg|ico|webmanifest)$/
 let pendingShare = null
 
 function assetsIn(html) {
@@ -150,10 +151,20 @@ self.addEventListener("fetch", (event) => {
 })
 
 self.addEventListener("message", (event) => {
-  if (event.data?.type === "take-share" && event.ports[0]) {
+  const d = event.data
+  if (d?.type === "take-share" && event.ports[0]) {
     event.ports[0].postMessage(pendingShare)
     pendingShare = null
   }
+  // A temporary device's tab is closing: end its session from here, where the request outlives
+  // the page. The token is used for this one request and not kept.
+  if (d?.type === "end-session" && typeof d.deviceId === "string" && typeof d.token === "string")
+    event.waitUntil(
+      fetch(`/device-api/devices/${encodeURIComponent(d.deviceId)}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${d.token}` },
+      }).catch(() => {}),
+    )
 })
 
 self.addEventListener("push", (event) => {
