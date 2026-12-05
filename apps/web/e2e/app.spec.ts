@@ -636,6 +636,8 @@ test("a secret field: masked, sent only to the laptop's pinned key, never stored
   await expect(tab.getByText("Waiting for synthetic-mbp to confirm")).toBeVisible()
   await expect.poll(async () => !!(await mbp.view(req.id)).ask.answer).toBe(true)
   await mbp.result(req.id, "done", "trusted")
+  // "Done" shows once the tab has pinned the key; closing earlier could cut that short.
+  await expect(tab.getByRole("button", { name: "Done" })).toBeVisible()
   await tab.close()
   await expect(beforeCard.getByTestId("secret-note")).toContainText(
     "Encrypted to synthetic-mbp only",
@@ -802,7 +804,8 @@ test("notifications: a question wakes a subscribed browser; tapping opens it", a
     const card = page.locator(`[data-note="${q.id}"]`)
     await sw.evaluate(async () => {
       const scope = globalThis as unknown as SwScope
-      for (const w of await scope.clients.matchAll({ type: "window" }))
+      // As sw.js does: just after install the page may not be controlled yet.
+      for (const w of await scope.clients.matchAll({ type: "window", includeUncontrolled: true }))
         w.postMessage({ type: "open-asks" })
     })
     await expect(card.getByRole("button", { name: "Newest" })).toBeVisible()
