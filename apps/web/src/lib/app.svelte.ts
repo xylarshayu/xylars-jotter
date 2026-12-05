@@ -844,6 +844,8 @@ class App {
 
   /** From a notification (ADR-0024): catches up, then opens the newest open question. */
   async openAsks(): Promise<void> {
+    // A sync already under way may have started before the question that woke us was asked.
+    await this.#syncing?.catch(() => {})
     await this.sync()
     const waiting = (await this.nb.asks({ status: ["open"] })).filter(
       (n) => n.ask!.kind !== "trust" && !n.locked,
