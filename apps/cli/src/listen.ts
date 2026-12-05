@@ -18,7 +18,10 @@ import {
   ASK_MAX_TTL_MS,
   ASK_NAME_RE,
   canonicalJson,
+  hasControlChars,
+  isSecretRef,
   type NoteView,
+  SECRET_MAX,
   rearm,
   verifyAnswer,
   withResult,
@@ -26,6 +29,7 @@ import {
 import { z } from "zod"
 import { loadTrust, nextChange, parseDuration, trustedKeys } from "./asks.ts"
 import { CliError, type Context, writePrivate } from "./context.ts"
+import { redact, SecretRefused, takeSecrets } from "./secrets.ts"
 
 type Local = Pick<Context, "io" | "cfg">
 
@@ -56,6 +60,13 @@ const Param = z.union([
     multiline: z.boolean().optional(),
   }),
   z.strictObject({ flag: z.literal(true), label: label.optional() }),
+  /** Masked on the phone, encrypted to this laptop only, given to the program on stdin only. */
+  z.strictObject({
+    secret: z.number().int().positive().max(SECRET_MAX),
+    label: label.optional(),
+    required: z.boolean().optional(),
+    otp: z.boolean().optional(),
+  }),
 ])
 type Param = z.output<typeof Param>
 
@@ -202,6 +213,13 @@ function actionParams(
     }
     if (v !== undefined && typeof v !== "string") return { ok: false, reason: `${id}: not text` }
     const s = v ?? ""
+    if ("secret" in p) {
+      // Only a sealed reference: a plain value would have been readable in the note.
+      if (s && !isSecretRef(s)) return { ok: false, reason: `${id}: not sealed` }
+      if (p.required && !s) return { ok: false, reason: `${id} is required` }
+      params[id] = s
+      continue
+    }
     if ("choice" in p) {
       if (s && !p.choice.includes(s)) return { ok: false, reason: `${id}: not an allowed choice` }
     } else {
@@ -320,6 +338,15 @@ function menuShape(a: ActionConfig): { fields: AskField[]; buttons: AskButton[] 
         ...(p.multiline ? { multiline: true } : {}),
         ...(p.required ? { required: true } : {}),
       }
+    if ("secret" in p)
+      return {
+        type: "secret",
+        id,
+        label: l,
+        max: p.secret,
+        ...(p.otp ? { otp: true } : {}),
+        ...(p.required ? { required: true } : {}),
+      }
     return { type: "checkbox", id, label: l }
   })
   const button = (typeof a.menu === "object" && a.menu.button) || "Run"
@@ -331,6 +358,8 @@ const stamp = () => new Date().toTimeString().slice(0, 8)
 class Listener {
   readonly #consumed: Consumed
   readonly #host: string
+  /** Secrets taken for an answer not yet run: the server hands each over only once. */
+  readonly #taken = new Map<string, Record<string, string>>()
 
   constructor(
     readonly ctx: Context,
@@ -462,6 +491,37 @@ class Listener {
       await this.settle(id, { status: "failed", text: p.reason })
       return
     }
+    // Take the secrets before claiming: one that can't be opened refuses the answer, which
+    // reopens the question for a fresh one.
+    const key = `${ask.nonce}.${v.answer.sig}`
+    let secrets = this.#taken.get(key)
+    if (!secrets) {
+      try {
+        secrets = await takeSecrets(this.ctx, id, ask, v.answer.values)
+      } catch (e) {
+        if (!(e instanceof SecretRefused)) throw e
+        this.log(n, `✗ ${who}: ${e.message}`)
+        await this.settle(id, { status: "rejected", text: e.message })
+        return
+      }
+      this.#taken.set(key, secrets)
+    }
+    // Each secret param gets its opened value; checked against this config, like the rest.
+    const secretIds = Object.entries(action.params)
+      .filter(([, p]) => "secret" in p)
+      .map(([pid]) => pid)
+    const params: AskValues = { ...p.params }
+    for (const pid of secretIds) {
+      const value = secrets[pid] ?? ""
+      const max = (action.params[pid] as { secret: number }).secret
+      if (value.length > max || hasControlChars(value)) {
+        this.#taken.delete(key)
+        this.log(n, `✗ ${who}: ${pid} is too long or has a control character`)
+        await this.settle(id, { status: "failed", text: `${pid}: too long or a bad character` })
+        return
+      }
+      params[pid] = value
+    }
     // Claim it on the server first, so a stale copy or a second laptop loses the race here.
     if (ask.result?.status !== "received") {
       const claimed = await this.ctx.nb.updateAsk(id, (a) =>
@@ -475,7 +535,7 @@ class Listener {
       action: n,
       host: this.#host,
       button: button.id,
-      params: p.params,
+      params,
       note: id,
       device: who,
       answeredAt: new Date(v.answer.at).toISOString(),
@@ -485,12 +545,20 @@ class Listener {
       JOT_BUTTON: button.id,
       JOT_NOTE: id,
       JOT_DEVICE: who,
-      ...Object.fromEntries(Object.entries(p.params).map(([k, x]) => [envName(k), String(x)])),
+      // Never a secret: the environment is easier to leak (ps, crash reports, child processes).
+      ...Object.fromEntries(
+        Object.entries(p.params)
+          .filter(([k]) => !secretIds.includes(k))
+          .map(([k, x]) => [envName(k), String(x)]),
+      ),
     })
     const cwd = this.ctx.io.env.HOME ?? homedir()
     const r = await execute(action.run, input, env, parseDuration(action.timeout), cwd)
     this.log(n, `${r.ok ? "✓" : "✗"} ${r.summary} (${(r.ms / 1000).toFixed(1)} s)`)
-    const text = replyText(action, r)
+    this.#taken.delete(key)
+    // The program may echo what it was given; nothing secret goes into the open note.
+    const reply = replyText(action, r)
+    const text = reply === undefined ? undefined : redact(reply, secrets)
     const saved = await this.settle(id, {
       status: r.ok ? "done" : "failed",
       ...(text ? { text } : {}),

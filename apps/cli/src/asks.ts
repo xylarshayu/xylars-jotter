@@ -19,7 +19,11 @@ import {
   ASK_NAME_RE,
   buttonId,
   isOpenChannel,
+  isSecretRef,
+  laptopKeyClaim,
   type NoteView,
+  SECRET_ASK_DEFAULT_TTL_MS,
+  SECRET_MAX,
   type TrustedKey,
   TRUST_TTL_MS,
   verifyAnswer,
@@ -30,6 +34,14 @@ import { randomBytes, toBase64Url } from "@jot/crypto"
 import { encode } from "uqr"
 import { z } from "zod"
 import { CliError, CliExit, type Context, writePrivate } from "./context.ts"
+import {
+  ensureLaptopKey,
+  loadLaptopKey,
+  type SecretFile,
+  SecretRefused,
+  takeSecrets,
+  writeSecretFile,
+} from "./secrets.ts"
 
 /** What the trust file needs: no server, no keys. */
 type Local = Pick<Context, "io" | "cfg">
@@ -117,7 +129,17 @@ export function askLines(ask: Ask, trusted: TrustedKey[], now = Date.now()): str
   for (const f of ask.fields) {
     const v = ask.answer?.values[f.id]
     const shown =
-      f.type === "checkbox" ? (v === true ? "☑" : "☐") : typeof v === "string" && v ? v : "…"
+      f.type === "checkbox"
+        ? v === true
+          ? "☑"
+          : "☐"
+        : f.type === "secret"
+          ? isSecretRef(v)
+            ? "(secret)"
+            : "…"
+          : typeof v === "string" && v
+            ? v
+            : "…"
     const extra = f.type === "choice" ? `  (${f.options.join(" / ")})` : ""
     out.push(`  ${f.label}: ${shown}${ask.answer ? "" : extra}`)
   }
@@ -152,11 +174,26 @@ export function askJson(ask: Ask, now = Date.now()) {
   }
 }
 
-function answerJson(ask: Ask, a: AskAnswer) {
+/** Values for output: a secret field shows only that it was sent (or its file, when taken here). */
+function shownValues(ask: Ask, a: AskAnswer, files: Record<string, SecretFile> = {}) {
+  const out: Record<string, unknown> = { ...a.values }
+  for (const f of ask.fields) {
+    if (f.type !== "secret") continue
+    const file = files[f.id]
+    out[f.id] = file
+      ? { secretFile: file.path, expiresAt: new Date(file.expiresAt).toISOString() }
+      : isSecretRef(a.values[f.id])
+        ? { secret: true }
+        : ""
+  }
+  return out
+}
+
+function answerJson(ask: Ask, a: AskAnswer, files?: Record<string, SecretFile>) {
   return {
     button: a.button,
     label: answerLabel(ask),
-    values: a.values,
+    values: shownValues(ask, a, files),
     device: a.device,
     key: a.key,
     at: new Date(a.at).toISOString(),
@@ -166,7 +203,15 @@ function answerJson(ask: Ask, a: AskAnswer) {
 /* ------------------------------ waiting ------------------------------ */
 
 export type WaitOutcome =
-  | { kind: "answered"; view: NoteView; ask: Ask; answer: AskAnswer; signer?: TrustedKey }
+  | {
+      kind: "answered"
+      view: NoteView
+      ask: Ask
+      answer: AskAnswer
+      signer?: TrustedKey
+      /** Secret fields, each in a one-use file (ADR-0025). */
+      secrets: Record<string, SecretFile>
+    }
   | { kind: "result"; view: NoteView; ask: Ask; result: AskResult }
   | { kind: "expired" | "timeout" | "deleted" | "closed" }
 
@@ -204,6 +249,7 @@ export async function waitForAnswer(
   id: string,
   deadline: number,
 ): Promise<WaitOutcome> {
+  const opened = new Map<string, Record<string, SecretFile>>()
   for (;;) {
     const row = ctx.nb.replica.notes.get(id)
     if (!row || row.deletedAt !== null) return { kind: "deleted" }
@@ -224,13 +270,36 @@ export async function waitForAnswer(
         ask,
         trusted: trustedKeys(ctx),
       })
+      let reason = v.ok ? null : v.reason
       if (v.ok) {
-        if (ask.result || (await record(ctx, id, { status: "received" })))
-          return { kind: "answered", view, ask, answer: v.answer, signer: v.signer }
-        continue
+        // Secrets are taken once, so keep them across a retry of the write below.
+        const key = `${ask.nonce}.${v.answer.sig}`
+        if (!opened.has(key) && !ask.result) {
+          try {
+            const values = await takeSecrets(ctx, id, ask, v.answer.values)
+            const files: Record<string, SecretFile> = {}
+            for (const [f, value] of Object.entries(values)) files[f] = writeSecretFile(ctx, value)
+            opened.set(key, files)
+          } catch (e) {
+            if (!(e instanceof SecretRefused)) throw e
+            reason = e.message
+          }
+        }
+        if (reason === null) {
+          if (ask.result || (await record(ctx, id, { status: "received" })))
+            return {
+              kind: "answered",
+              view,
+              ask,
+              answer: v.answer,
+              signer: v.signer,
+              secrets: opened.get(key) ?? {},
+            }
+          continue
+        }
       }
-      ctx.io.err(`refused an answer: ${v.reason}`)
-      if (await record(ctx, id, { status: "rejected", text: v.reason })) continue
+      ctx.io.err(`refused an answer: ${reason}`)
+      if (await record(ctx, id, { status: "rejected", text: reason! })) continue
     } else if (status === "expired") {
       if (!ask.result) await record(ctx, id, { status: "expired" })
       return { kind: "expired" }
@@ -250,13 +319,22 @@ function finish(ctx: Context, id: string, o: WaitOutcome, json: boolean): void {
         JSON.stringify({
           id,
           status: "answered",
-          ...answerJson(o.ask, o.answer),
+          ...answerJson(o.ask, o.answer, o.secrets),
           ...(o.signer ? { trusted: o.signer.name } : {}),
         }),
       )
     } else {
       ctx.io.out(answerLabel(o.ask) ?? o.answer.button)
-      for (const [k, v] of Object.entries(o.answer.values)) ctx.io.out(`${k}: ${String(v)}`)
+      for (const [k, v] of Object.entries(o.answer.values)) {
+        const file = o.secrets[k]
+        const secret = o.ask.fields.some((f) => f.id === k && f.type === "secret")
+        ctx.io.out(`${k}: ${file ? `(secret) ${file.path}` : secret ? "" : String(v)}`)
+      }
+      if (Object.keys(o.secrets).length)
+        ctx.io.err(
+          'Each secret is in a file only you can read, deleted in 5 minutes: use it as `cmd < "$file"` ' +
+            'or "$(cat "$file")", then `rm -f "$file"`. Never echo it.',
+        )
     }
     return
   }
@@ -291,6 +369,10 @@ export interface AskOpts {
   text?: string[]
   choice?: string[]
   check?: string[]
+  /** Secret fields (ADR-0025): masked on the phone, encrypted to one laptop only. */
+  secret?: string[]
+  /** Secret fields that take a one-time code (the phone offers its OTP autofill). */
+  otp?: string[]
   required?: string[]
   confirm?: string
   danger?: string[]
@@ -364,9 +446,24 @@ export async function buildAsk(
     const [id, label] = idLabel(c, "--check")
     fields.push({ type: "checkbox", id, label })
   }
+  for (const c of opts.secret ?? []) {
+    const [id, label] = idLabel(c, "--secret")
+    fields.push({ type: "secret", id, label, max: SECRET_MAX })
+  }
+  for (const o of opts.otp ?? []) {
+    let f = fields.find((x) => x.id === o)
+    if (!f) {
+      const [id, label] = idLabel(o, "--otp")
+      f = { type: "secret", id, label, max: SECRET_MAX }
+      fields.push(f)
+    }
+    if (f.type !== "secret") throw new CliError(`--otp ${o}: not a secret field`)
+    f.otp = true
+  }
   for (const r of opts.required ?? []) {
     const f = fields.find((x) => x.id === r)
-    if (!f || f.type === "checkbox") throw new CliError(`--required ${r}: no such text or choice`)
+    if (!f || f.type === "checkbox")
+      throw new CliError(`--required ${r}: no such text, choice or secret field`)
     f.required = true
   }
   const ids = new Set<string>()
@@ -422,7 +519,17 @@ export async function ask(
         "and scan the code with your phone (or use --no-wait)",
     )
   const { buttons, fields } = await buildAsk(opts, readSpec)
-  const ttlMs = parseDuration(opts.expires ?? "1h")
+  const secret = fields.some((f) => f.type === "secret")
+  // The phone encrypts a secret to the laptop it goes to: this one, unless an action runs it.
+  if (secret && (opts.on ?? ctx.cfg.host) === ctx.cfg.host && !loadLaptopKey(ctx))
+    throw new CliError(
+      "this laptop has no key for secret fields yet: run `jot trust add` and scan it with the phone",
+    )
+  const ttlMs = opts.expires
+    ? parseDuration(opts.expires)
+    : secret
+      ? SECRET_ASK_DEFAULT_TTL_MS
+      : 3600_000
   const req: AskRequest = { kind: "ask", buttons, fields, ttlMs, from: ctx.cfg.host }
   if (opts.action && opts.on) req.action = { name: opts.action, host: opts.on }
   const note = await ctx.nb.ask(ch.id, text, req)
@@ -494,6 +601,15 @@ export async function trustAdd(
   if (await ctx.nb.pendingCount()) throw new CliError("the server did not accept the request")
   // The MAC key goes only into the link's fragment, which browsers never send to the server.
   const macKey = randomBytes(32)
+  // This laptop's own key rides along, vouched for by the same MAC key: the phone pins it and
+  // encrypts secret fields to it (ADR-0025). The note id is needed first, hence a second write.
+  const recipient = await ensureLaptopKey(ctx)
+  const claim = await laptopKeyClaim(macKey, note.id, note.ask!, recipient)
+  if (
+    (await ctx.nb.updateAsk(note.id, (a) => ({ ...a, laptop: claim }))) !== "sent" ||
+    (await ctx.nb.pendingCount())
+  )
+    throw new CliError("the server did not accept the request")
   const link = `${ctx.cfg.server}/#/trust/${note.id}.${toBase64Url(macKey)}`
   ctx.io.err(
     "Scan this with the phone's camera, or in Jotter: Settings → Pair a device → Scan code. One use, 10 minutes:",
