@@ -23,7 +23,8 @@ max ≤ 256}`. CLI: `jot ask --secret <id[:label]>` and `--otp <id[:label]>` (a 
   key (`"jot-laptop-v1\n" + canonical {note, nonce, from, recipient}`). The phone pins
   `host → key` only if the MAC checks, so the server can't swap in its own key. The request hash
   covers it, so the phone's signature does too. Laptops trusted before this need one more
-  `jot trust add`; the app says so on a secret field it has no key for.
+  `jot trust add`; the app says so on a secret field it has no key for. An app older than this
+  drops the key when it answers, so `jot trust add` warns when the answer comes back without it.
 - **On the phone**, the field is a password input (keyboards don't learn it; password managers
   are asked to keep out, `autocomplete="one-time-code"` for OTP fields), labelled "Encrypted to
   <host> only". On Submit, each value is padded to 512 bytes, bound to the note, the question's
@@ -42,6 +43,8 @@ RETURNING`), so it can be taken once. Upload ids are 128 random bits.
   the value: a fresh file in `~/.local/state/jot/secrets/` (directory 700, file 600), as
   `{"secretFile": path, "expiresAt": …}` in `--json` or `pin: (secret) <path>`. A detached
   process deletes it after 5 minutes, and every `jot` run deletes files past their time.
+- **Declining.** A form asked with no `--button` gets Submit and Decline; Decline is a skip
+  button, and a skip button never seals or sends a secret.
 - **Expiry.** A question with a secret field expires in 15 minutes by default and within a day at
   most. Menus are exempt: nothing is uploaded until they are run.
 - **Not in**: the note body, its history, search, the mirror, export (`(secret, sent to <host>)`),
