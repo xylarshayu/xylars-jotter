@@ -165,6 +165,8 @@
       {/if}
       {#if status === "answered" && !note.pending}
         <p class="muted">Waiting for {host}…</p>
+      {:else if status === "received" && ask.action}
+        <p class="muted">Running on {ask.result!.by}… · {timeLabel(ask.result!.at)}</p>
       {:else if status === "received"}
         <p class="ok">✓ Received by {ask.result!.by} · {timeLabel(ask.result!.at)}</p>
       {:else if status === "done"}

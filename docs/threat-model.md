@@ -115,6 +115,10 @@ laptop pinned by scanning its own QR code, for this exact question, before it ex
 - Trust enrollment is phishable only by getting the owner to scan a code that isn't on their own
   laptop's screen; the app says so before trusting.
 - Asks work only in open channels; nothing about them reaches locked-channel content.
+- A tap runs only what the laptop lists in its own `actions.json`, with values checked against
+  that file, never a command from the note ([ADR-0023](adr/0023-action-listener.md)). The
+  program runs without a shell and without jot's keys or the Access token in its environment.
+  Its output goes into the open note only if the action's `reply` says so.
 
 ### A stolen phone
 

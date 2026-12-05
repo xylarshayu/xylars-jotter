@@ -241,6 +241,39 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jot.mirror.plist
 tail -f ~/Library/Logs/jot-mirror.log
 ```
 
+## Questions and actions from the phone (optional)
+
+Agents can ask you a question and wait for the answer: `jot ask "Merge PR 42?" -b Merge -b Hold`.
+Only devices this laptop trusts can answer. Trust your phone once per laptop:
+
+```sh
+jot trust add        # shows a QR code: scan it on the phone (Settings → Pair a device → Scan code)
+jot trust list       # jot trust rm <name> to stop accepting a device
+```
+
+To let a tap run something on this laptop, list it in `~/.config/jot/actions.json` (mode 600) and
+run the listener ([ADR-0023](docs/adr/0023-action-listener.md)). Buttons only name an action;
+what runs is in this file:
+
+```json
+{
+  "actions": {
+    "example-approve": {
+      "run": ["/absolute/path/to/program"],
+      "maxAge": "12h",
+      "reply": "last-line"
+    }
+  }
+}
+```
+
+```sh
+jot listen --once                 # prints "Listening as <host>": the name --on uses
+jot ask "Re-authorize?" --action example-approve --on <host> -b Approve --skip Ignore
+jot listen --launchd > ~/Library/LaunchAgents/jot.listen.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jot.listen.plist
+```
+
 ## Moving from another instance
 
 `jot migrate` copies a whole account to a fresh one, as ciphertext. That covers every channel,
