@@ -888,6 +888,13 @@ test("moves to a new build once it is cached, never losing a draft", async ({ pa
       .replace(/-next\d/, "")
     await route.fulfill({ response: await route.fetch({ url: original }) })
   })
+  // The deploy also changes the icon, which keeps its name.
+  await context.route("/icon.svg", async (route) => {
+    const res = await route.fetch()
+    await route.fulfill({ response: res, body: (await res.text()) + `<!--icon${next}-->` })
+  })
+  const cachedIcon = () =>
+    page.evaluate(async () => (await (await caches.match("/icon.svg"))?.text()) ?? "")
   // The build a page runs ("" while it is reloading).
   const build = (p: Page) => () =>
     p
@@ -917,6 +924,7 @@ test("moves to a new build once it is cached, never losing a draft", async ({ pa
   await page.reload()
   await expect.poll(build(page), { timeout: 15_000 }).toContain("-next1")
   await expect(composer(page)).toBeVisible()
+  await expect.poll(cachedIcon).toContain("<!--icon-next1-->")
 
   // In use with a draft: it stays put, even when it comes back into view...
   await composer(page).fill("synthetic draft that must survive")

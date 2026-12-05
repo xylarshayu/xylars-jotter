@@ -4,6 +4,7 @@
  *   caches our own index.html, never an Access login page). When the refresh
  *   brings a new build, open pages are told ("updated"), and move to it.
  * - /assets/*: hashed, immutable, cache-first.
+ * - Icons and the manifest: cache-first, refreshed along with the shell.
  * - /api/attachments/* and /device-api/attachments/*: immutable ciphertext, cache-first (works
  *   offline), except from a temporary device (x-jot-no-store), which leaves nothing behind.
  * - Other /api/*, /device-api/* and /cdn-cgi/* (Access sign-in and logout): always network.
@@ -15,6 +16,7 @@
  */
 const SHELL = "jot-shell-v1"
 const FILES = "jot-files-v1"
+const STATIC = /\.(png|svg|webmanifest)$/
 let pendingShare = null
 
 function assetsIn(html) {
@@ -34,12 +36,20 @@ async function refreshShell() {
   const assets = assetsIn(html)
   await cache.addAll([...assets, "/boot.js"])
   await cache.put("/index.html", res)
-  // Drop assets of older builds.
+  // Drop assets of older builds, and refresh the unhashed files (icons, manifest): they keep
+  // their names when they change, so the cached copies would otherwise stay forever.
   const keep = new Set(assets)
-  for (const req of await cache.keys()) {
-    const path = new URL(req.url).pathname
-    if (path.startsWith("/assets/") && !keep.has(path)) await cache.delete(req)
-  }
+  await Promise.all(
+    (await cache.keys()).map(async (req) => {
+      const path = new URL(req.url).pathname
+      if (path.startsWith("/assets/")) {
+        if (!keep.has(path)) await cache.delete(req)
+      } else if (STATIC.test(path)) {
+        const fresh = await fetch(req.url, { cache: "no-cache", redirect: "manual" })
+        if (fresh.ok && fresh.type === "basic" && !fresh.redirected) await cache.put(req, fresh)
+      }
+    }),
+  )
   // A new build is cached: each page compares its own script with these and reloads if older.
   if (before && before.join(" ") !== assets.join(" "))
     for (const w of await self.clients.matchAll({ type: "window", includeUncontrolled: true }))
@@ -133,7 +143,7 @@ self.addEventListener("fetch", (event) => {
   if (
     url.pathname.startsWith("/assets/") ||
     url.pathname === "/boot.js" ||
-    /\.(png|svg|webmanifest)$/.test(url.pathname)
+    STATIC.test(url.pathname)
   ) {
     event.respondWith(cacheFirst(SHELL, req))
   }
