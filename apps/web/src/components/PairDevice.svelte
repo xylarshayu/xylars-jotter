@@ -75,6 +75,14 @@
       try {
         if (video.readyState >= 2) {
           for (const code of await detector.detect(video)) {
+            // A laptop's `jot trust add` code (ADR-0022): open it here if it's for this server.
+            if (/#\/trust\//.test(code.rawValue)) {
+              stopCamera()
+              const url = new URL(code.rawValue)
+              if (url.origin === location.origin) location.hash = url.hash
+              else error = "That code is for another Jotter server."
+              return
+            }
             if (/#\/pair\//.test(code.rawValue)) {
               void check(code.rawValue)
               return
@@ -164,6 +172,7 @@
     {:else}
       <p class="hint">
         On the new device, open Jotter and choose <b>Pair with your phone</b>. Then scan its code.
+        This also scans a laptop's <code>jot trust add</code> code.
       </p>
       {#if scanning}
         <video bind:this={video} playsinline muted></video>
