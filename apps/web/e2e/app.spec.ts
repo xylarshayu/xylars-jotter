@@ -872,6 +872,71 @@ test("works offline: queued notes upload when back online, shell loads offline",
   await other.close()
 })
 
+test("moves to a new build once it is cached, never losing a draft", async ({ page, context }) => {
+  // A "deploy": "/" names renamed copies of this build's scripts. The service worker's
+  // background refresh goes through the context's routes, so it sees the new build.
+  let next = ""
+  await context.route("/", async (route) => {
+    const res = await route.fetch()
+    const html = (await res.text()).replace(/(\/assets\/[^"]+)\.js"/g, `$1${next}.js"`)
+    await route.fulfill({ response: res, body: html })
+  })
+  await context.route(/\/assets\/.+-next\d\.js$/, async (route) => {
+    const original = route
+      .request()
+      .url()
+      .replace(/-next\d/, "")
+    await route.fulfill({ response: await route.fetch({ url: original }) })
+  })
+  // The build a page runs ("" while it is reloading).
+  const build = (p: Page) => () =>
+    p
+      .evaluate(() => document.querySelector("script[type=module]")?.getAttribute("src") ?? "")
+      .catch(() => "")
+  const shown = (p: Page) =>
+    p.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+  const marked = () => page.evaluate(() => (window as { marker?: number }).marker)
+
+  await pasteKey(page)
+  await page.evaluate(async () => void (await navigator.serviceWorker.ready))
+  await page.reload()
+  await expect
+    .poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller)))
+    .toBe(true)
+  // The pre-script outline is gone once the app shows itself.
+  await expect(composer(page)).toBeVisible()
+  await expect(page.locator("#boot")).toHaveCount(0)
+  expect(await build(page)()).toMatch(/^\/assets\/.+\.js$/)
+  expect(await build(page)()).not.toContain("-next")
+
+  // Opened, not touched yet: it reloads straight into the new build.
+  next = "-next1"
+  await page.reload()
+  await expect.poll(build(page), { timeout: 15_000 }).toContain("-next1")
+  await expect(composer(page)).toBeVisible()
+
+  // In use with a draft: it stays put, even when it comes back into view...
+  await composer(page).fill("synthetic draft that must survive")
+  await page.evaluate(() => ((window as { marker?: number }).marker = 1))
+  next = "-next2"
+  const other = await context.newPage()
+  await other.goto("/")
+  await expect.poll(build(other), { timeout: 15_000 }).toContain("-next2")
+  await shown(page)
+  expect(await marked()).toBe(1)
+  await expect(composer(page)).toHaveValue("synthetic draft that must survive")
+
+  // ...and moves once nothing would be lost and it is next shown.
+  await composer(page).fill("")
+  await shown(page)
+  await expect.poll(build(page), { timeout: 15_000 }).toContain("-next2")
+  expect(await marked()).toBeUndefined()
+  await other.close()
+})
+
 test("serves a strict CSP and no inline script", async ({ request }) => {
   const res = await request.get("/")
   const csp = res.headers()["content-security-policy"] ?? ""

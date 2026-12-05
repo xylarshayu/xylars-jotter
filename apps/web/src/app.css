@@ -197,3 +197,72 @@ button {
     transition: none !important;
   }
 }
+
+/* The outline in index.html, shown until the app starts. It mimics App.svelte's shell. */
+#boot {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  background: var(--bg);
+  color: var(--faint);
+  pointer-events: none;
+}
+.boot-side {
+  background: var(--surface-2);
+  border-right: 1px solid var(--line);
+  padding: calc(20px + env(safe-area-inset-top)) 20px 0;
+  font-weight: 650;
+  font-size: 1.1rem;
+  color: var(--text);
+}
+.boot-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.boot-top {
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+  padding: env(safe-area-inset-top) 16px 0 60px;
+  border-bottom: 1px solid var(--line);
+  font-size: 1.06rem;
+  font-weight: 620;
+  color: var(--text);
+}
+.boot-feed {
+  flex: 1;
+}
+.boot-composer {
+  border-top: 1px solid var(--line);
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+}
+.boot-composer span {
+  display: block;
+  max-width: 760px;
+  margin: 0 auto;
+  min-height: var(--tap);
+  padding: 11px 16px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--surface);
+  line-height: 1.4;
+}
+@media (min-width: 900px) {
+  .boot-top span {
+    visibility: hidden;
+  }
+  .boot-top {
+    padding-left: 16px;
+  }
+}
+@media (max-width: 899px) {
+  #boot {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .boot-side {
+    display: none;
+  }
+}
