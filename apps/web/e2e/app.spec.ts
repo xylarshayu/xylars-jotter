@@ -536,6 +536,49 @@ test("an action shows what runs where; an offline answer waits; expired asks are
   await expect(card.getByText("Synthetic ok")).toBeVisible()
 })
 
+test("answers a form: a required choice gates Submit; values reach the laptop", async ({
+  page,
+}) => {
+  const mbp = await laptop()
+  const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: which account?", {
+    kind: "ask",
+    from: "synthetic-mbp",
+    fields: [
+      {
+        id: "account",
+        type: "choice",
+        label: "Account",
+        options: ["Alpha", "Beta"],
+        required: true,
+      },
+      { id: "note", type: "text", label: "Note", multiline: true },
+      { id: "readme", type: "checkbox", label: "Also update the README" },
+    ],
+    buttons: [
+      { id: "submit", label: "Submit", style: "primary" },
+      { id: "skip", label: "Skip", skip: true },
+    ],
+  })
+  await pasteKey(page)
+  const card = page.locator(`[data-note="${q.id}"]`)
+  const submit = card.getByRole("button", { name: "Submit" })
+  await expect(submit).toBeDisabled()
+  await expect(card.getByRole("button", { name: "Skip" })).toBeEnabled()
+
+  await card.getByLabel("Account").selectOption("Beta")
+  await card.getByLabel("Note", { exact: true }).fill("synthetic note text")
+  await card.getByLabel("Also update the README").check()
+  await submit.click()
+  await expect(card.getByText("Waiting for synthetic-mbp…")).toBeVisible()
+  // The answered form stays readable, and inert.
+  await expect(card.getByLabel("Account")).toHaveValue("Beta")
+  await expect(card.getByLabel("Account")).toBeDisabled()
+
+  await expect
+    .poll(async () => (await mbp.view(q.id)).ask.answer?.values)
+    .toEqual({ account: "Beta", note: "synthetic note text", readme: true })
+})
+
 test("works offline: queued notes upload when back online, shell loads offline", async ({
   page,
   context,
