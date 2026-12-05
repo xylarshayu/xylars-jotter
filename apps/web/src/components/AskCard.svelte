@@ -2,8 +2,10 @@
   import {
     answerLabel,
     askStatus,
+    checkSecretValue,
     checkValues,
     emptyValues,
+    isSecretRef,
     type AskButton,
     type AskValues,
     type NoteView,
@@ -41,8 +43,26 @@
   const shown = $derived(ask.answer?.values ?? values)
   const stack = $derived(ask.buttons.length > 2 || ask.fields.length > 0)
 
+  // Secret fields (ADR-0025): sent encrypted to that laptop only, so they need its pinned key
+  // and the network. What is typed stays in this card's memory until it is sealed.
+  const secrets = $derived(ask.fields.filter((f) => f.type === "secret"))
+  const secretKey = $derived(secrets.length ? app.secretRecipient(note) : null)
+  const SAMPLE_REF = `s1.${"A".repeat(22)}.${"0".repeat(64)}`
+
   function problem(b: AskButton): string | null {
-    return checkValues(ask, b.id, values)
+    const probe = { ...values }
+    for (const f of secrets) {
+      const v = String(values[f.id] ?? "")
+      if (!v) continue
+      const bad = checkSecretValue(f, v)
+      if (bad) return bad
+      probe[f.id] = SAMPLE_REF
+    }
+    if (secrets.some((f) => values[f.id])) {
+      if (!secretKey) return `Run jot trust add on ${host} first`
+      if (!app.online) return "Secrets are sent only while online"
+    }
+    return checkValues(ask, b.id, probe)
   }
 
   function tap(b: AskButton) {
@@ -54,6 +74,8 @@
     confirming = null
     sending = true
     await app.answer(note, b.id, $state.snapshot(values))
+    // Gone from memory whether it was sent or not; the person types it again to retry.
+    for (const f of secrets) values[f.id] = ""
     sending = false
   }
 </script>
@@ -83,6 +105,47 @@
             onchange={(e) => (values[f.id] = e.currentTarget.checked)}
           />
           {f.label}
+        </label>
+      {:else if f.type === "secret"}
+        <label class="fieldrow">
+          <span class="flabel">{f.label}{f.required ? " *" : ""}</span>
+          {#if ask.answer}
+            <input
+              class="field"
+              type="password"
+              disabled
+              value=""
+              placeholder={isSecretRef(ask.answer.values[f.id]) ? "Sent" : "Not sent"}
+            />
+          {:else}
+            <!-- A password field: keyboards don't learn it. Password managers are told to keep out. -->
+            <input
+              class="field"
+              type="password"
+              name={`jot-secret-${note.id}-${f.id}`}
+              disabled={!open}
+              maxlength={f.max ?? 256}
+              autocomplete={f.otp ? "one-time-code" : "off"}
+              inputmode={f.otp ? "numeric" : undefined}
+              autocapitalize="off"
+              spellcheck="false"
+              data-1p-ignore
+              data-lpignore="true"
+              data-bwignore
+              data-form-type="other"
+              data-testid="secret-input"
+              value={String(values[f.id] ?? "")}
+              oninput={(e) => (values[f.id] = e.currentTarget.value)}
+            />
+          {/if}
+          <span class="lock" data-testid="secret-note">
+            <span aria-hidden="true">🔒</span>
+            {#if secretKey || ask.answer}
+              Encrypted to <b>{host}</b> only
+            {:else}
+              This device has no key for <b>{host}</b>: run <code>jot trust add</code> there
+            {/if}
+          </span>
         </label>
       {:else}
         <label class="fieldrow">
@@ -213,6 +276,10 @@
   }
   .flabel {
     font-size: 0.86rem;
+    color: var(--muted);
+  }
+  .lock {
+    font-size: 0.8rem;
     color: var(--muted);
   }
   .area {

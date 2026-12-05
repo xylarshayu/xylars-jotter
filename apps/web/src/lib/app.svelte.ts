@@ -20,6 +20,7 @@ import {
   parseImportLine,
   receivePairing,
   Replica,
+  secretTarget,
   startPairing,
   toImportLine,
   type AskValues,
@@ -31,6 +32,7 @@ import {
   type PairingRequest,
   type Signer,
   type SyncProgress,
+  verifiedLaptopKey,
 } from "@jot/core"
 import {
   CryptoError,
@@ -181,6 +183,8 @@ class App {
   temporary = $state(false)
   /** This device's answer-signing key fingerprint, once it has one (ADR-0022). */
   signingKey = $state<string | null>(null)
+  /** Laptop keys pinned when this device was trusted on them: host → recipient (ADR-0025). */
+  laptops = $state<Record<string, string>>({})
   /** Bumped on every replica change, for views that read notes outside the feed. */
   changes = $state(0)
 
@@ -288,6 +292,7 @@ class App {
       }
       await this.nb.keys.setOpenKey(key)
       this.nb.importPlainCache(plain)
+      this.laptops = (await this.#db.get<Record<string, string>>("kv", "laptops")) ?? {}
     } catch {
       this.phase = "failed"
       return
@@ -1018,6 +1023,12 @@ class App {
     await this.#signer()
   }
 
+  /** The pinned key of the laptop a question's secret fields go to, if this device has it. */
+  secretRecipient(n: NoteView): string | null {
+    const host = n.ask ? secretTarget(n.ask) : null
+    return (host && this.laptops[host]) || null
+  }
+
   /** Signs and sends an answer. False when it wasn't sent (the reason is a toast). */
   async answer(n: NoteView, button: string, values: AskValues, macKey?: Uint8Array) {
     const signer = await this.#signer()
@@ -1025,8 +1036,26 @@ class App {
       this.toast("A temporary device can't answer. Use your phone.", "error")
       return false
     }
+    // Secret values are encrypted to that laptop and uploaded now, so they need the network:
+    // nothing secret ever waits in the outbox.
+    const secret = n.ask?.fields.some((f) => f.type === "secret" && values[f.id])
+    const secretRecipient = this.secretRecipient(n)
+    if (secret && !secretRecipient) {
+      this.toast(
+        `Run jot trust add on ${n.ask && secretTarget(n.ask)} to send it secrets.`,
+        "error",
+      )
+      return false
+    }
+    if (secret && !this.online) {
+      this.toast("A secret can be sent only while online.", "error")
+      return false
+    }
     try {
-      const r = await this.nb.answer(n.id, button, values, signer, macKey ? { macKey } : {})
+      const r = await this.nb.answer(n.id, button, values, signer, {
+        ...(macKey ? { macKey } : {}),
+        ...(secret && secretRecipient ? { secretRecipient } : {}),
+      })
       if (r === "rejected") {
         this.toast("Already answered on another device.", "error")
         return false
@@ -1057,7 +1086,22 @@ class App {
       this.toast("That isn't a Jotter trust code.", "error")
       return Promise.resolve(false)
     }
-    return this.answer(n, n.ask!.buttons[0]!.id, {}, key)
+    return this.#trust(n, key)
+  }
+
+  async #trust(n: NoteView, macKey: Uint8Array): Promise<boolean> {
+    // The laptop's own key, if the code vouches for it: secret fields are encrypted to it.
+    const laptop = await verifiedLaptopKey(macKey, n.id, n.ask!)
+    if (!(await this.answer(n, n.ask!.buttons[0]!.id, {}, macKey))) return false
+    if (laptop && !this.temporary) {
+      const before = this.laptops[laptop.host]
+      const laptops = { ...this.laptops, [laptop.host]: laptop.recipient }
+      await this.#db.write([{ store: "kv", kv: [["laptops", laptops]] }])
+      this.laptops = laptops
+      if (before && before !== laptop.recipient)
+        this.toast(`${laptop.host} has a new key; secrets now go to the new one.`)
+    }
+    return true
   }
 
   /* ---------------------------- channels ---------------------------- */
