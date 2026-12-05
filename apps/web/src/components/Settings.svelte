@@ -2,11 +2,23 @@
   import { app } from "../lib/app.svelte.ts"
   import Devices from "./Devices.svelte"
   import { HIDE_CHOICES, IDLE_CHOICES, type EnterMode, type Theme } from "../lib/settings.ts"
+  import type { PushState } from "../lib/push.ts"
 
   let importInput = $state<HTMLInputElement>()
   let importResult = $state("")
   let importing = $state(false)
   let confirmForget = $state(false)
+  let push = $state<PushState | null>(null)
+  let pushBusy = $state(false)
+  $effect(() => {
+    if (!app.temporary) void app.pushState().then((s) => (push = s))
+  })
+
+  async function togglePush() {
+    pushBusy = true
+    push = push === "on" ? await app.disablePush() : await app.enablePush()
+    pushBusy = false
+  }
 
   const themes: [Theme, string][] = [
     ["system", "System"],
@@ -66,6 +78,42 @@
       adds a line and you tap send. Ctrl/⌘+Enter always sends.
     </p>
   </section>
+
+  {#if !app.temporary && push !== null}
+    <section data-testid="notifications">
+      <h2>Notifications</h2>
+      {#if push === "on" || push === "off"}
+        <label class="line">
+          <span>Tell me when a question is waiting</span>
+          <input
+            type="checkbox"
+            class="switch"
+            checked={push === "on"}
+            disabled={pushBusy}
+            onchange={togglePush}
+          />
+        </label>
+        <p class="hint">
+          The notification only says that a question is waiting; tap it to open the question. It
+          never shows the question, and the server and push service learn only when one was asked.
+        </p>
+      {:else if push === "needs-install"}
+        <p class="hint">
+          On iPhone and iPad, notifications work in the installed app: Share → Add to Home Screen,
+          then turn them on there.
+        </p>
+      {:else if push === "blocked"}
+        <p class="hint">Notifications are blocked for this site in the browser's settings.</p>
+      {:else if push === "unavailable"}
+        <p class="hint">
+          This server isn't set up for notifications. Run <code>pnpm provision</code> again to add a push
+          key.
+        </p>
+      {:else}
+        <p class="hint">This browser can't show notifications.</p>
+      {/if}
+    </section>
+  {/if}
 
   <section>
     <h2>Auto-lock</h2>
@@ -225,5 +273,10 @@
   }
   .hidden {
     display: none;
+  }
+  .switch {
+    width: 22px;
+    height: 22px;
+    accent-color: var(--accent);
   }
 </style>

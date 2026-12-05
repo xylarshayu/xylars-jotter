@@ -8,6 +8,9 @@
  * - Other /api/*, /device-api/* and /cdn-cgi/* (Access sign-in and logout): always network.
  * - POST /share (Web Share Target): kept in memory until the app takes it.
  *   Shared text is plaintext, so it is never written to storage.
+ * - push (ADR-0024): pushes are empty. The notification says only that a question is waiting,
+ *   never which: showing it would need the open key here and would put it on the lock screen.
+ *   Tapping it opens the app at the newest open question, where the card shows what will run.
  */
 const SHELL = "jot-shell-v1"
 const FILES = "jot-files-v1"
@@ -130,4 +133,32 @@ self.addEventListener("message", (event) => {
     event.ports[0].postMessage(pendingShare)
     pendingShare = null
   }
+})
+
+self.addEventListener("push", (event) => {
+  event.waitUntil(
+    self.registration.showNotification("Jotter", {
+      body: "A question is waiting for your answer.",
+      tag: "jot-ask",
+      renotify: true,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+    }),
+  )
+})
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close()
+  event.waitUntil(
+    (async () => {
+      const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+      const win = wins.find((w) => new URL(w.url).origin === self.location.origin)
+      if (win) {
+        await win.focus().catch(() => {})
+        win.postMessage({ type: "open-asks" })
+      } else {
+        await self.clients.openWindow("/#/asks")
+      }
+    })(),
+  )
 })
