@@ -10,6 +10,7 @@
   import Setup from "./components/Setup.svelte"
   import Sidebar from "./components/Sidebar.svelte"
   import Toasts from "./components/Toasts.svelte"
+  import TrustDevice from "./components/TrustDevice.svelte"
   import TopBar from "./components/TopBar.svelte"
 
   // Files dropped anywhere go to the composer, any type (ADR-0017). Without this, a drop
@@ -80,6 +81,8 @@
         <SettingsView />
       {:else if app.route.view === "pair"}
         <PairDevice />
+      {:else if app.route.view === "trust"}
+        <TrustDevice />
       {:else}
         <Feed />
         <Composer />

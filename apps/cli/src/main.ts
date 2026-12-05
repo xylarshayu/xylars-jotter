@@ -1,12 +1,13 @@
-import { existsSync, readdirSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { Writable } from "node:stream"
 import { Command, CommanderError } from "commander"
-import { ApiError, LockedError } from "@jot/core"
+import { ApiError, AskError, LockedError } from "@jot/core"
 import { CryptoError } from "@jot/crypto"
+import * as asks from "./asks.ts"
 import * as cmd from "./commands.ts"
-import { CliError, Context, type Io, writePrivate } from "./context.ts"
+import { CliError, CliExit, Context, type Io, loadConfig, writePrivate } from "./context.ts"
 import { migrate } from "./migrate.ts"
 import { writeTree } from "./tree.ts"
 
@@ -187,6 +188,79 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .description("delete a note (kept in history)")
     .action(async (id: string) => cmd.remove(await open(), id))
 
+  const collect = (v: string, prev: string[] = []) => [...prev, v]
+  program
+    .command("ask [question...]")
+    .description(
+      "ask the owner a question with buttons (and fields) in an open channel; waits for an " +
+        "answer from a device this laptop trusts. Exit 0 answered, 2 expired or timed out, " +
+        "3 deleted or closed, 4 the action failed",
+    )
+    .option("-c, --channel <channel>", "open channel name or id")
+    .option(
+      "-b, --button <label>",
+      "a button (repeatable; default OK, or Submit with fields)",
+      collect,
+    )
+    .option("--danger <label>", "a button that asks to confirm, shown in red (repeatable)", collect)
+    .option("--skip <label>", "a button that may leave required fields empty (repeatable)", collect)
+    .option("--confirm <text>", "the first button asks to confirm with this text")
+    .option("--text <id[:label]>", "a text field (repeatable)", collect)
+    .option("--choice <id[:label]=a,b,c>", "a choice field (repeatable)", collect)
+    .option("--check <id[:label]>", "a checkbox (repeatable)", collect)
+    .option("--required <id>", "a text or choice field that must be filled (repeatable)", collect)
+    .option(
+      "--spec <file>",
+      "buttons and fields as JSON {buttons, fields}, in any order (flags list text, then choice, then checkbox fields); - for stdin",
+    )
+    .option("--action <name>", "a named action for --on's listener to run (never a command)")
+    .option("--on <host>", "the laptop that runs --action (see `jot listen`)")
+    .option("--expires <duration>", "how long it can be answered, e.g. 30m, 6h, 7d", "1h")
+    .option("--timeout <duration>", "stop waiting after this; the question stays open")
+    .option("--no-wait", "print the note id and return")
+    .option("--json", "JSON output")
+    .action(async (words: string[], o: asks.AskOpts) => {
+      if (o.spec === "-" && !words.length)
+        throw new CliError("with --spec -, give the question as arguments")
+      const text = await readText(io, words)
+      const readSpec = async () =>
+        o.spec === "-" ? io.readStdin() : readFileSync(resolve(io.cwd, o.spec!), "utf8")
+      const ctx = await open()
+      await asks.ask(ctx, text, o, readSpec, (ref) => cmd.resolveChannel(ctx, ref))
+    })
+
+  program
+    .command("wait <id>")
+    .description("wait for an answer to a question asked earlier (same exit codes as ask)")
+    .option("--timeout <duration>", "stop waiting after this")
+    .option("--json", "JSON output")
+    .action(async (id: string, o: { timeout?: string; json?: boolean }) =>
+      asks.waitCmd(await open(), id, o),
+    )
+
+  const trust = program
+    .command("trust")
+    .description("device keys whose answers this laptop accepts (ADR-0022)")
+  trust
+    .command("add")
+    .description("show a QR code; scanning it on the phone lets it answer for this laptop")
+    .option("-c, --channel <channel>", "open channel for the one-time request")
+    .option("--name <name>", "what to call the device here")
+    .option("--json", "JSON output")
+    .action(async (o: { channel?: string; name?: string; json?: boolean }) => {
+      const ctx = await open()
+      await asks.trustAdd(ctx, o, (ref) => cmd.resolveChannel(ctx, ref))
+    })
+  trust
+    .command("list")
+    .description("list trusted devices")
+    .option("--json", "JSON output")
+    .action(async (o: { json?: boolean }) => asks.trustList({ io, cfg: loadConfig(io) }, o))
+  trust
+    .command("rm <name>")
+    .description("stop accepting a device's answers (by name or fingerprint)")
+    .action(async (name: string) => asks.trustRemove({ io, cfg: loadConfig(io) }, name))
+
   program
     .command("import <file>")
     .description("import JSONL (idempotent by source_id; never creates channels)")
@@ -314,6 +388,7 @@ export async function run(argv: string[], baseIo: Io): Promise<number> {
       }
     }
     if (e instanceof CommanderError) return e.exitCode
+    if (e instanceof CliExit) return e.code
     // Stack frames only: messages can contain input snippets (e.g. JSON parse errors).
     if (io.env.JOT_DEBUG === "1" && e instanceof Error)
       io.err(`${e.name}\n${(e.stack ?? "").split("\n").slice(1).join("\n")}`)
@@ -327,7 +402,7 @@ export async function run(argv: string[], baseIo: Io): Promise<number> {
 
 /** Error messages never include note content or passphrases. */
 function explain(e: unknown): string {
-  if (e instanceof CliError) return e.message
+  if (e instanceof CliError || e instanceof AskError) return e.message
   if (e instanceof LockedError) return "channel is locked"
   if (e instanceof CryptoError) return "wrong passphrase or bad key"
   if (e instanceof ApiError) {

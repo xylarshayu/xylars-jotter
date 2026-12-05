@@ -252,11 +252,104 @@ export const AttachmentRef = z.object({
 })
 export type AttachmentRef = z.output<typeof AttachmentRef>
 
+/* ---------- Actionable notes (ADR-0022): only ever inside an encrypted note body ---------- */
+
+/** A button, field or option id, and an action or host name: short and plain. */
+export const ASK_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const askName = z.string().regex(ASK_NAME_RE)
+const label = z.string().min(1).max(200)
+
+export const AskButton = z.object({
+  id: askName,
+  label: z.string().min(1).max(60),
+  style: z.enum(["primary", "danger"]).optional(),
+  /** Asked once more, in a sheet, before the answer is signed. */
+  confirm: z.string().max(500).optional(),
+  /** Answers without the form: required fields may stay empty ("Skip", "Cancel"). */
+  skip: z.boolean().optional(),
+})
+export type AskButton = z.output<typeof AskButton>
+
+export const AskField = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("text"),
+    id: askName,
+    label,
+    placeholder: z.string().max(200).optional(),
+    multiline: z.boolean().optional(),
+    required: z.boolean().optional(),
+    max: z.number().int().positive().max(4000).optional(),
+  }),
+  z.object({
+    type: z.literal("choice"),
+    id: askName,
+    label,
+    options: z.array(z.string().min(1).max(200)).min(1).max(30),
+    required: z.boolean().optional(),
+  }),
+  z.object({ type: z.literal("checkbox"), id: askName, label }),
+])
+export type AskField = z.output<typeof AskField>
+
+export const AskValues = z.record(z.string(), z.union([z.string(), z.boolean()]))
+export type AskValues = z.output<typeof AskValues>
+
+/** A device's signed answer. `key` is the signer's fingerprint; laptops look it up in their pins. */
+export const AskAnswer = z.object({
+  button: askName,
+  values: AskValues,
+  at: ms,
+  key: z.string().max(64),
+  /** What the answering device calls itself, e.g. "Chrome on Android". Display only. */
+  device: z.string().max(100),
+  sig: b64,
+  /** Trust asks only: the signer's public key and the MAC that proves it scanned the QR. */
+  pub: b64.optional(),
+  mac: z.string().max(100).optional(),
+})
+export type AskAnswer = z.output<typeof AskAnswer>
+
+export const ASK_RESULT_STATUSES = [
+  "received",
+  "done",
+  "failed",
+  "rejected",
+  "expired",
+  "closed",
+] as const
+export const AskResult = z.object({
+  status: z.enum(ASK_RESULT_STATUSES),
+  /** The laptop that wrote it. */
+  by: z.string().max(64),
+  at: ms,
+  /** A short line: the action's reply, or why an answer was refused. */
+  text: z.string().max(2000).optional(),
+})
+export type AskResult = z.output<typeof AskResult>
+
+export const ASK_KINDS = ["ask", "trust", "menu"] as const
+export const Ask = z.object({
+  /** 128-bit random, base64url. A new one each time a menu is re-armed. */
+  nonce: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
+  kind: z.enum(ASK_KINDS),
+  fields: z.array(AskField).max(12).default([]),
+  buttons: z.array(AskButton).min(1).max(6),
+  /** A fleet trigger: an action NAME that `host` looks up in its own allowlist. Never a command. */
+  action: z.object({ name: askName, host: askName }).optional(),
+  /** The laptop asking (trust asks show it). */
+  from: askName.optional(),
+  expiresAt: ms,
+  answer: AskAnswer.optional(),
+  result: AskResult.optional(),
+})
+export type Ask = z.output<typeof Ask>
+
 export const NoteBody = z.object({
   v: z.literal(1),
   text: z.string(),
   links: z.array(z.string()).default([]),
   attachments: z.array(AttachmentRef).default([]),
+  ask: Ask.optional(),
 })
 export type NoteBody = z.output<typeof NoteBody>
 

@@ -1,5 +1,16 @@
 import { readFileSync } from "node:fs"
 import { type Browser, expect, test, type Page } from "@playwright/test"
+import {
+  Api,
+  type Ask,
+  Notebook,
+  TRUST_TTL_MS,
+  type TrustedKey,
+  verifyAnswer,
+  verifyTrustAnswer,
+  withResult,
+} from "@jot/core"
+import { randomBytes, toBase64Url } from "@jot/crypto"
 
 // Synthetic data only. One account per run (fresh local D1); tests run in order.
 const PASS = "synthetic-e2e-passphrase"
@@ -397,6 +408,175 @@ test("locked channel: append without unlock, unlock, lock, nothing stored in pla
   await page.goto("/#/")
   await expect(feed(page).getByText("synthetic first note")).toBeVisible()
   await expect(feed(page).getByText("synthetic locked secret")).toHaveCount(0)
+})
+
+/** A laptop running `jot` (ADR-0022), played by the core notebook with the open key. */
+async function laptop() {
+  const nb = new Notebook({ api: new Api({ baseUrl: BASE }) })
+  await nb.keys.setOpenKey(openKey)
+  await nb.sync()
+  const inbox = (await nb.findChannel("Inbox"))!
+  /** The question as the laptop sees it after syncing. */
+  const view = async (id: string) => {
+    await nb.sync()
+    const v = (await nb.noteView(nb.replica.notes.get(id)!))!
+    return { text: v.text, ask: v.ask as Ask }
+  }
+  const result = (id: string, status: "received" | "done", text?: string) =>
+    nb.updateAsk(id, (a) => withResult(a, { status, by: "synthetic-mbp", at: Date.now(), text }))
+  return { nb, inbox, view, result }
+}
+
+let phoneKey: TrustedKey | undefined
+
+test("trusts this device for a laptop, then answers its question live", async ({ page }) => {
+  const mbp = await laptop()
+  // What `jot trust add` does: a trust request, and a QR of its link with a one-time key.
+  const macKey = randomBytes(32)
+  const req = await mbp.nb.ask(mbp.inbox.id, "Synthetic trust request", {
+    kind: "trust",
+    from: "synthetic-mbp",
+    buttons: [{ id: "trust", label: "Trust", style: "primary" }],
+    ttlMs: TRUST_TTL_MS,
+  })
+  await pasteKey(page)
+  // In the feed a trust request has no buttons: only the laptop's code can answer it.
+  const inFeed = page.locator(`[data-note="${req.id}"]`)
+  await expect(inFeed.getByText("Scan the code on that laptop's screen")).toBeVisible()
+  await expect(inFeed.getByRole("button", { name: "Trust" })).toHaveCount(0)
+
+  await page.goto(`/#/trust/${req.id}.${toBase64Url(macKey)}`)
+  await expect(page.getByText("Let this device answer questions and run actions on")).toBeVisible()
+  const fp = page.getByTestId("signing-fingerprint")
+  await expect(fp).toHaveText(/^[0-9A-Z]{5}(-[0-9A-Z]{5}){3}$/)
+  const fingerprint = (await fp.textContent())!
+  await page.getByRole("button", { name: "Trust synthetic-mbp" }).click()
+  await expect(page.getByText("Waiting for synthetic-mbp to confirm")).toBeVisible()
+
+  await expect
+    .poll(async () => {
+      const v = await mbp.view(req.id)
+      const t = await verifyTrustAnswer({ noteId: req.id, ...v, macKey })
+      if (t.ok) phoneKey = { ...t.key, name: "phone" }
+      return t.ok
+    })
+    .toBe(true)
+  expect(phoneKey!.fingerprint).toBe(fingerprint)
+  await mbp.result(req.id, "done", "trusted on synthetic-mbp as phone")
+  await expect(page.getByText("synthetic-mbp trusts this device now.")).toBeVisible()
+  await page.getByRole("button", { name: "Done" }).click()
+
+  // A question shows up without a reload (long-poll) and is answered with a tap.
+  const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: merge the PR?", {
+    kind: "ask",
+    from: "synthetic-mbp",
+    buttons: [
+      { id: "merge", label: "Merge", style: "primary" },
+      { id: "hold", label: "Hold" },
+    ],
+  })
+  const card = page.locator(`[data-note="${q.id}"]`)
+  await expect(card.getByRole("button", { name: "Merge" })).toBeVisible({ timeout: 10_000 })
+  // A question can't be edited: the answer is signed over its text.
+  await card.locator("time").click({ button: "right" })
+  await expect(page.getByRole("menuitem", { name: "Copy" })).toBeVisible()
+  await expect(page.getByRole("menuitem", { name: "Edit" })).toHaveCount(0)
+  await page.keyboard.press("Escape")
+
+  await card.getByRole("button", { name: "Merge" }).click()
+  await expect(card.getByText("Waiting for synthetic-mbp…")).toBeVisible()
+  await expect(card.getByRole("button", { name: "Hold" })).toHaveCount(0)
+  await expect
+    .poll(async () => {
+      const v = await mbp.view(q.id)
+      const r = await verifyAnswer({ noteId: q.id, ...v, trusted: [phoneKey!] })
+      return r.ok && r.answer.button
+    })
+    .toBe("merge")
+  await mbp.result(q.id, "received")
+  await expect(card.getByText("Received by synthetic-mbp")).toBeVisible({ timeout: 10_000 })
+})
+
+test("an action shows what runs where; an offline answer waits; expired asks are inert", async ({
+  page,
+  context,
+}) => {
+  const mbp = await laptop()
+  const old = await mbp.nb.ask(mbp.inbox.id, "Synthetic: too late?", {
+    kind: "ask",
+    buttons: [{ id: "ok", label: "Too late" }],
+    ttlMs: 1000,
+  })
+  await new Promise((r) => setTimeout(r, 1500))
+  const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: run it?", {
+    kind: "ask",
+    from: "synthetic-mbp",
+    buttons: [{ id: "run", label: "Run", style: "danger", confirm: "Run it now?" }],
+    action: { name: "synthetic-action", host: "synthetic-host" },
+  })
+  await pasteKey(page)
+  await expect(page.locator(`[data-note="${old.id}"]`).getByText(/^Expired/)).toBeVisible()
+  await expect(page.getByRole("button", { name: "Too late" })).toHaveCount(0)
+
+  const card = page.locator(`[data-note="${q.id}"]`)
+  await expect(card.getByTestId("ask-action")).toHaveText(/Runs synthetic-action on synthetic-host/)
+  await context.setOffline(true)
+  await card.getByRole("button", { name: "Run" }).click()
+  await expect(card.getByText("Run it now?")).toBeVisible()
+  await card.getByRole("button", { name: "Run" }).click()
+  await expect(card.getByText(/Sending…/)).toBeVisible()
+  await context.setOffline(false)
+  await expect(card.getByText("Waiting for synthetic-host…")).toBeVisible({ timeout: 15_000 })
+
+  await expect.poll(async () => (await mbp.view(q.id)).ask.answer?.button).toBe("run")
+  await mbp.nb.updateAsk(q.id, (a) =>
+    withResult(a, { status: "done", by: "synthetic-host", at: Date.now(), text: "Synthetic ok" }),
+  )
+  await expect(card.getByText("Done on synthetic-host")).toBeVisible({ timeout: 10_000 })
+  await expect(card.getByText("Synthetic ok")).toBeVisible()
+})
+
+test("answers a form: a required choice gates Submit; values reach the laptop", async ({
+  page,
+}) => {
+  const mbp = await laptop()
+  const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: which account?", {
+    kind: "ask",
+    from: "synthetic-mbp",
+    fields: [
+      {
+        id: "account",
+        type: "choice",
+        label: "Account",
+        options: ["Alpha", "Beta"],
+        required: true,
+      },
+      { id: "note", type: "text", label: "Note", multiline: true },
+      { id: "readme", type: "checkbox", label: "Also update the README" },
+    ],
+    buttons: [
+      { id: "submit", label: "Submit", style: "primary" },
+      { id: "skip", label: "Skip", skip: true },
+    ],
+  })
+  await pasteKey(page)
+  const card = page.locator(`[data-note="${q.id}"]`)
+  const submit = card.getByRole("button", { name: "Submit" })
+  await expect(submit).toBeDisabled()
+  await expect(card.getByRole("button", { name: "Skip" })).toBeEnabled()
+
+  await card.getByLabel("Account").selectOption("Beta")
+  await card.getByLabel("Note", { exact: true }).fill("synthetic note text")
+  await card.getByLabel("Also update the README").check()
+  await submit.click()
+  await expect(card.getByText("Waiting for synthetic-mbp…")).toBeVisible()
+  // The answered form stays readable, and inert.
+  await expect(card.getByLabel("Account")).toHaveValue("Beta")
+  await expect(card.getByLabel("Account")).toBeDisabled()
+
+  await expect
+    .poll(async () => (await mbp.view(q.id)).ask.answer?.values)
+    .toEqual({ account: "Beta", note: "synthetic note text", readme: true })
 })
 
 test("works offline: queued notes upload when back online, shell loads offline", async ({

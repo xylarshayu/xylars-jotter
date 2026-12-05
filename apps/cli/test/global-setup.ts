@@ -50,13 +50,16 @@ async function server(): Promise<string> {
 }
 
 export async function setup(project: TestProject) {
-  // The second server is an empty "deployment" for `jot migrate`.
+  // The second server is an empty "deployment" for `jot migrate`; the third is for ask.test.ts,
+  // whose own open key and long waits would otherwise mix with cli.test.ts running beside it.
   // One at a time: two `wrangler dev`s starting together can race for the same internal socket
   // ("Address already in use (socket direct:1:default)").
   const main = await server()
   const target = await server()
+  const asks = await server()
   project.provide("serverUrl", main)
   project.provide("targetUrl", target)
+  project.provide("askServerUrl", asks)
 }
 
 export async function teardown() {
@@ -75,5 +78,6 @@ declare module "vitest" {
   export interface ProvidedContext {
     serverUrl: string
     targetUrl: string
+    askServerUrl: string
   }
 }

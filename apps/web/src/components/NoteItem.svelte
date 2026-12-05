@@ -4,6 +4,7 @@
   import { fullDate, timeLabel } from "../lib/dates.ts"
   import { linkify } from "../lib/linkify.ts"
   import { contextMenu } from "../lib/menu.ts"
+  import AskCard from "./AskCard.svelte"
   import Attachment from "./Attachment.svelte"
   import Icon from "./Icon.svelte"
 
@@ -74,7 +75,8 @@
     return [
       ...(inSearch ? [{ label: "Jump to", icon: "jump", run: () => app.jumpTo(note) }] : []),
       { label: "Copy", icon: "copy", run: () => void copy() },
-      { label: "Edit", icon: "edit", run: () => app.startEdit(note) },
+      // A question can't be edited: answers are signed over its text (ADR-0022).
+      ...(note.ask ? [] : [{ label: "Edit", icon: "edit", run: () => app.startEdit(note) }]),
       { label: "Move…", icon: "move", run: () => openAt("move") },
       {
         label: "History",
@@ -135,6 +137,8 @@
     </p>
   {/if}
 
+  {#if note.ask}<AskCard {note} />{/if}
+
   {#each note.attachments as a (a.id)}
     <Attachment channelId={note.channelId} att={a} />
   {/each}
@@ -187,9 +191,11 @@
   {#if selected}
     <div class="actions">
       {#if mode === "actions"}
-        <button class="act" onclick={() => app.startEdit(note)}
-          ><Icon name="edit" size={18} />Edit</button
-        >
+        {#if !note.ask}
+          <button class="act" onclick={() => app.startEdit(note)}
+            ><Icon name="edit" size={18} />Edit</button
+          >
+        {/if}
         <button class="act" onclick={() => (mode = "move")}
           ><Icon name="move" size={18} />Move</button
         >

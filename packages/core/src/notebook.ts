@@ -27,7 +27,18 @@ import {
 } from "./codec.ts"
 import { newId } from "./ids.ts"
 import { isOpenChannel, KeyRing, LockedError } from "./keyring.ts"
+import {
+  ASK_DEFAULT_TTL_MS,
+  ASK_MAX_TTL_MS,
+  askSearchText,
+  askStatus,
+  newAskNonce,
+  signAnswer,
+  type Signer,
+} from "./ask.ts"
 import type {
+  Ask,
+  AskValues,
   AttachmentRef,
   ChannelRow,
   CreateNote,
@@ -37,7 +48,7 @@ import type {
   PreviewItem,
   UpdateNote,
 } from "./model.ts"
-import { MAX_ATTACHMENT_PLAIN_BYTES } from "./model.ts"
+import { Ask as AskSchema, MAX_ATTACHMENT_PLAIN_BYTES } from "./model.ts"
 import { fitPreviewImage, type ImageShrinker } from "./previews.ts"
 import { PENDING_SEQ, Replica } from "./replica.ts"
 import { search } from "./search.ts"
@@ -105,6 +116,8 @@ export interface NoteView {
   pending: boolean
   /** True if the note lives in a locked channel (never persist or mirror its plaintext). */
   locked: boolean
+  /** A question with buttons or a form (ADR-0022). */
+  ask?: Ask
 }
 
 /** Decrypted note, cached by version. Exportable for open channels only. */
@@ -147,6 +160,19 @@ export interface AddNoteOptions {
   /** Import idempotency key. Only its SHA-256 is sent to the server. */
   sourceId?: string
   previews?: PreviewItem[]
+  ask?: Ask
+}
+
+/** What `Notebook.ask` needs; the nonce is made for it. */
+export type AskRequest = Omit<Ask, "nonce" | "answer" | "result" | "expiresAt" | "fields"> & {
+  fields?: Ask["fields"]
+  /** Default one hour, at most 30 days. */
+  ttlMs?: number
+}
+
+/** Asks work in open channels only: an agent can't read an answer in a locked one (ADR-0022). */
+export class AskError extends Error {
+  override name = "AskError"
 }
 
 export class Notebook {
@@ -430,7 +456,7 @@ export class Notebook {
         }
       }
     }
-    return {
+    const view: NoteView = {
       id: row.id,
       channelId: row.channelId,
       version: row.version,
@@ -443,6 +469,8 @@ export class Notebook {
       pending: row.seq === PENDING_SEQ,
       locked: !isOpenChannel(channel),
     }
+    if (c.body.ask) view.ask = c.body.ask
+    return view
   }
 
   /**
@@ -529,6 +557,7 @@ export class Notebook {
         ...v.links,
         ...v.attachments.map((a) => a.name ?? ""),
         ...v.previews.flatMap((p) => [p.title ?? "", p.description ?? "", p.site ?? "", p.url]),
+        v.ask ? askSearchText(v.ask) : "",
       ].join("\n")
       views.push({ ...v, raw: v.text, text: hay })
     }
@@ -539,6 +568,7 @@ export class Notebook {
     const channel = this.channel(channelId)
     const links = [...new Set([...extractLinks(text), ...(opts.links ?? [])])]
     const body: NoteBody = { v: 1, text, links, attachments: opts.attachments ?? [] }
+    if (opts.ask) body.ask = opts.ask
     const now = Date.now()
     const req: CreateNote = {
       id: newId(opts.createdAt ?? now),
@@ -596,6 +626,8 @@ export class Notebook {
     const row = this.#note(id)
     const view = await this.noteView(row)
     if (!view) throw new LockedError()
+    // An answer is signed over the question's text; changing it would void the answer.
+    if (view.ask) throw new AskError("a question can't be edited; delete it and ask again")
     const channel = this.channel(row.channelId)
     const links = [...new Set(extractLinks(text))]
     const body: NoteBody = { v: 1, text, links, attachments: view.attachments }
@@ -631,6 +663,8 @@ export class Notebook {
       )
     }
     const body: NoteBody = { v: 1, text: view.text, links: view.links, attachments }
+    // In a locked channel an ask is inert: nothing that holds only the open key can see it.
+    if (view.ask) body.ask = view.ask
     const req: UpdateNote = {
       baseVersion: row.version,
       channelId: toChannelId,
@@ -642,6 +676,99 @@ export class Notebook {
     if (intoLocked) req.purgeHistory = true
     this.#applyLocalUpdate(row, req, body)
     await this.#enqueue({ kind: "updateNote", id, req })
+  }
+
+  /* ------------------------ actionable notes ----------------------- */
+
+  /** Posts a question with buttons (and fields) to an open channel. */
+  async ask(channelId: string, text: string, req: AskRequest): Promise<NoteView> {
+    if (!isOpenChannel(this.channel(channelId)))
+      throw new AskError("questions work only in open channels")
+    const { ttlMs = ASK_DEFAULT_TTL_MS, ...rest } = req
+    if (ttlMs <= 0 || ttlMs > ASK_MAX_TTL_MS) throw new AskError("expiry must be within 30 days")
+    const parsed = AskSchema.safeParse({
+      ...rest,
+      fields: rest.fields ?? [],
+      nonce: newAskNonce(),
+      expiresAt: Date.now() + ttlMs,
+    })
+    if (!parsed.success) {
+      // Where and what, never the value: labels can be anything the asker typed.
+      const issue = parsed.error.issues[0]!
+      throw new AskError(`bad question: ${issue.path.join(".")}: ${issue.message}`)
+    }
+    const ids = new Set(parsed.data.buttons.map((b) => b.id))
+    if (ids.size !== parsed.data.buttons.length) throw new AskError("two buttons have the same id")
+    return this.addNote(channelId, text, { ask: parsed.data })
+  }
+
+  /** Signs and sends an answer. Rejected by the server if someone answered first. */
+  async answer(
+    id: string,
+    button: string,
+    values: AskValues,
+    signer: Signer,
+    opts: { macKey?: Uint8Array } = {},
+  ): Promise<WriteOutcome> {
+    const row = this.#note(id)
+    const view = await this.noteView(row)
+    if (!view?.ask) throw new AskError("not a question")
+    if (view.locked) throw new AskError("questions work only in open channels")
+    const answer = await signAnswer({
+      noteId: id,
+      text: view.text,
+      ask: view.ask,
+      button,
+      values,
+      signer,
+      ...(opts.macKey ? { macKey: opts.macKey } : {}),
+    })
+    const ask: Ask = { ...view.ask, answer }
+    delete ask.result
+    return this.#writeAsk(row, view, ask)
+  }
+
+  /**
+   * Replaces a note's ask (a laptop recording a result, re-arming a menu). Applied at once and
+   * queued. `rejected` means the note changed meanwhile (someone answered or edited first).
+   */
+  async updateAsk(id: string, fn: (ask: Ask) => Ask): Promise<WriteOutcome> {
+    const row = this.#note(id)
+    const view = await this.noteView(row)
+    if (!view?.ask) throw new AskError("not a question")
+    return this.#writeAsk(row, view, fn(view.ask))
+  }
+
+  async #writeAsk(row: NoteRow, view: NoteView, ask: Ask): Promise<WriteOutcome> {
+    const channel = this.channel(row.channelId)
+    const body: NoteBody = {
+      v: 1,
+      text: view.text,
+      links: view.links,
+      attachments: view.attachments,
+      ask,
+    }
+    const req: UpdateNote = {
+      baseVersion: row.version,
+      body: await sealNoteBody(channel.recipient, body),
+    }
+    this.#applyLocalUpdate(row, req, body)
+    await this.#enqueue({ kind: "updateNote", id: row.id, req })
+    const now = this.replica.notes.get(row.id)
+    if (!now || now.seq === PENDING_SEQ) return "pending"
+    return now.body === req.body ? "sent" : "rejected"
+  }
+
+  /** Readable notes with an ask, newest first. */
+  async asks(opts: { status?: ReturnType<typeof askStatus>[] } = {}): Promise<NoteView[]> {
+    const out: NoteView[] = []
+    for (const row of this.#feedRows()) {
+      const v = await this.noteView(row)
+      if (!v?.ask) continue
+      if (opts.status && !opts.status.includes(askStatus(v.ask))) continue
+      out.push(v)
+    }
+    return out
   }
 
   async deleteNote(id: string): Promise<void> {
@@ -885,7 +1012,11 @@ export class Notebook {
     for (const { op } of await this.outbox.load())
       waiting.add(op.kind === "createNote" ? op.req.id : op.id)
     for (const [id, row] of this.replica.notes) {
-      if (row.seq === PENDING_SEQ && !waiting.has(id)) this.replica.notes.delete(id)
+      if (row.seq === PENDING_SEQ && !waiting.has(id)) {
+        this.replica.notes.delete(id)
+        // The server's copy may have the same version number with other content.
+        this.#cache.delete(id)
+      }
     }
     this.replica.cursor = 0
     try {
@@ -925,6 +1056,9 @@ export class Notebook {
     return (await this.outbox.load()).length
   }
 }
+
+/** What happened to one write: on the server, still queued (offline), or refused. */
+export type WriteOutcome = "sent" | "pending" | "rejected"
 
 export interface FlushResult {
   sent: number

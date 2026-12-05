@@ -14,6 +14,7 @@ import {
   parseImportLine,
 } from "@jot/core"
 import { generateKeyPair } from "@jot/crypto"
+import { askJson, askLines, askSummary, loadTrust } from "./asks.ts"
 import { CliError, type Context, type Io, writePrivate } from "./context.ts"
 import { shrinkPreviewImage } from "./images.ts"
 import {
@@ -60,6 +61,7 @@ async function noteJson(ctx: Context, n: NoteView) {
     links: n.links,
     previews: n.previews.map(({ image: _image, ...p }) => p),
     attachments: n.attachments,
+    ...(n.ask ? { ask: askJson(n.ask) } : {}),
   }
 }
 
@@ -72,13 +74,14 @@ async function printNotes(ctx: Context, notes: NoteView[], o: OutputOpts): Promi
     const firstLine = n.text.split("\n")[0] ?? ""
     const extra = n.text.includes("\n") ? " …" : ""
     const title = n.previews[0]?.title ? `  [${n.previews[0].title}]` : ""
+    const ask = n.ask && !n.locked ? `  ${askSummary(n.ask)}` : ""
     ctx.io.out(
-      `${short(n.createdAt)}  ${n.id}  #${await channelLabel(ctx, n.channelId)}  ${firstLine}${extra}${title}`,
+      `${short(n.createdAt)}  ${n.id}  #${await channelLabel(ctx, n.channelId)}  ${firstLine}${extra}${title}${ask}`,
     )
   }
 }
 
-async function resolveChannel(ctx: Context, ref: string | undefined): Promise<ChannelRow> {
+export async function resolveChannel(ctx: Context, ref: string | undefined): Promise<ChannelRow> {
   const r = ref ?? ctx.cfg.defaultChannel
   if (!r) throw new CliError("no channel given (-c <name|id>) and no defaultChannel configured")
   const row = await ctx.nb.findChannel(r)
@@ -245,7 +248,15 @@ export async function read(
   for (const a of view.attachments) ctx.io.out(`# attachment: ${a.id} ${a.mime} ${a.name ?? ""}`)
   ctx.io.out("")
   ctx.io.out(view.text)
+  if (view.ask) ctx.io.out(["", ...askBlock(ctx, view)].join("\n"))
   for (const h of history ?? []) ctx.io.out(`\n--- v${h.version} (${iso(h.createdAt)})\n${h.text}`)
+}
+
+/** A question's controls, or why it has none: in a locked channel no agent could read an answer. */
+function askBlock(ctx: Context, view: NoteView): string[] {
+  if (!view.ask) return []
+  if (view.locked) return ["  (a question in a locked channel: actions work only in open channels)"]
+  return askLines(view.ask, loadTrust(ctx))
 }
 
 function sizeLabel(n: number): string {
@@ -278,6 +289,7 @@ export async function show(ctx: Context, id: string): Promise<void> {
 
   ctx.io.out(`#${await channelLabel(ctx, view.channelId)} · ${short(view.createdAt)} · ${view.id}`)
   if (view.text) ctx.io.out(`\n${view.text}`)
+  if (view.ask) ctx.io.out(["", ...askBlock(ctx, view)].join("\n"))
   for (const p of view.previews) {
     ctx.io.out(`\n🔗 ${[p.site, p.title].filter(Boolean).join(" · ") || p.url}`)
     if (p.description) ctx.io.out(`   ${p.description}`)

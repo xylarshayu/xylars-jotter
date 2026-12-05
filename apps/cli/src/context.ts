@@ -1,7 +1,7 @@
 /** Configuration, local caches and the notebook for one CLI invocation. */
 import { createHash } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { homedir, hostname } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { Api, Notebook, Replica, type PlainEntry, type ReplicaSnapshot } from "@jot/core"
 import { parseIdentity } from "@jot/crypto"
@@ -24,13 +24,39 @@ export class CliError extends Error {
   override name = "CliError"
 }
 
+/** Ends a command with an exit code other than 0 or 1, after it printed what it had to. */
+export class CliExit extends Error {
+  override name = "CliExit"
+  constructor(readonly code: number) {
+    super(`exit ${code}`)
+  }
+}
+
 export interface Config {
   server: string
   openKeyFile?: string
   notesDir: string
   lockedNotesDir: string
   cacheDir: string
+  /** Where config.json lives; the trusted device keys and actions sit next to it. */
+  configDir: string
+  /** Local state: answers this laptop already acted on (ADR-0022). */
+  stateDir: string
+  /** This laptop's name on asks and results, e.g. "mbp". Default: the hostname. */
+  host: string
   defaultChannel?: string
+}
+
+/** A hostname as an ask host name: lowercase letters, digits, dot, dash and underscore. */
+export function hostName(raw: string): string {
+  return (
+    raw
+      .toLowerCase()
+      .replace(/\.local$/, "")
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^[^a-z0-9]+/, "")
+      .slice(0, 64) || "laptop"
+  )
 }
 
 export function loadConfig(io: Io): Config {
@@ -57,6 +83,11 @@ export function loadConfig(io: Io): Config {
     notesDir: expand(env.JOT_NOTES_DIR ?? file.notesDir ?? "~/jot/notes"),
     lockedNotesDir: expand(env.JOT_LOCKED_NOTES_DIR ?? file.lockedNotesDir ?? "~/jot/notes-locked"),
     cacheDir: expand(env.JOT_CACHE_DIR ?? join(env.XDG_CACHE_HOME ?? join(home, ".cache"), "jot")),
+    configDir: dirname(configPath),
+    stateDir: expand(
+      env.JOT_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, ".local", "state"), "jot"),
+    ),
+    host: hostName(env.JOT_HOST ?? file.host ?? hostname()),
   }
   const keyFile = env.JOT_OPEN_KEY_FILE ?? file.openKeyFile
   if (keyFile) cfg.openKeyFile = expand(keyFile)

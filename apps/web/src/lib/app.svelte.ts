@@ -10,6 +10,7 @@ import {
   Api,
   ApiError,
   approvePairing,
+  AskError,
   checkPairing,
   isOpenChannel,
   LockedError,
@@ -21,17 +22,29 @@ import {
   Replica,
   startPairing,
   toImportLine,
+  type AskValues,
   type AttachmentRef,
   type ChannelView,
   type DeviceRow,
   type NoteView,
   type PairingOffer,
   type PairingRequest,
+  type Signer,
   type SyncProgress,
 } from "@jot/core"
-import { CryptoError, generateKeyPair, isHybridIdentity, parseIdentity } from "@jot/crypto"
+import {
+  CryptoError,
+  fromBase64Url,
+  generateKeyPair,
+  generateSigningKey,
+  isHybridIdentity,
+  parseIdentity,
+  signingFingerprint,
+  type SigningKeyPair,
+} from "@jot/crypto"
 import { startAutoLock } from "./autolock.ts"
 import { Db, IdbOutbox, Persist } from "./db.ts"
+import { deviceLabel } from "./device.ts"
 import { prepareFile, shrinkPreviewImage } from "./images.ts"
 import { download, releaseAll, releaseUnreadable } from "./media.ts"
 import { applyTheme, loadSettings, saveSettings, type Settings } from "./settings.ts"
@@ -42,6 +55,11 @@ export type Route =
   | { view: "settings" }
   /** Sending the open key to a new device; `link` is the scanned `#/pair/…` link, if any. */
   | { view: "pair"; link: string | null }
+  /**
+   * Trusting this device on a laptop (`jot trust add`, ADR-0022). `mac` is the one-time key from
+   * the laptop's QR: it is only ever in the URL fragment, which the browser never sends.
+   */
+  | { view: "trust"; note: string; mac: string }
 export interface Toast {
   id: number
   text: string
@@ -55,6 +73,8 @@ export function parseHash(h: string): Route {
   if (h === "#/settings") return { view: "settings" }
   if (h === "#/pair") return { view: "pair", link: null }
   if (/^#\/pair\/[\w-]+\.[\w-]+$/.test(h)) return { view: "pair", link: h }
+  const t = /^#\/trust\/([0-9A-Z]{26})\.([\w-]{43})$/.exec(h)
+  if (t) return { view: "trust", note: t[1]!, mac: t[2]! }
   const m = /^#\/c\/([0-9A-Z]{26})$/.exec(h)
   return { view: "feed", channel: m ? m[1]! : ALL }
 }
@@ -62,11 +82,13 @@ export function parseHash(h: string): Route {
 export function hashFor(r: Route): string {
   if (r.view === "settings") return "#/settings"
   if (r.view === "pair") return r.link ?? "#/pair"
+  if (r.view === "trust") return `#/trust/${r.note}.${r.mac}`
   return r.channel === ALL ? "#/" : `#/c/${r.channel}`
 }
 
 export function describe(e: unknown): string {
   if (e instanceof LockedError) return "That channel is locked."
+  if (e instanceof AskError) return `${e.message[0]!.toUpperCase()}${e.message.slice(1)}.`
   if (e instanceof CryptoError) return "Wrong passphrase."
   if (e instanceof PairingError) {
     return e.code === "mismatch"
@@ -156,6 +178,10 @@ class App {
   openRecipient = $state("")
   /** Memory only: nothing in IndexedDB, forgotten on close or idle (ADR-0016). */
   temporary = $state(false)
+  /** This device's answer-signing key fingerprint, once it has one (ADR-0022). */
+  signingKey = $state<string | null>(null)
+  /** Bumped on every replica change, for views that read notes outside the feed. */
+  changes = $state(0)
 
   nb!: Notebook
   /** A paired device's session (ADR-0019). Kept in IndexedDB, or in memory on a temporary device. */
@@ -176,6 +202,9 @@ class App {
   #searchTimer: ReturnType<typeof setTimeout> | undefined
   #autolock: { stop(): void; touch(): void } | undefined
   #forgetTimer: { stop(): void; touch(): void } | undefined
+  /** The long-poll loop: running while the app is visible; aborting it restarts it. */
+  #watching: Promise<void> | undefined
+  #watchCtl: AbortController | undefined
 
   constructor() {
     try {
@@ -298,19 +327,21 @@ class App {
     addEventListener("online", () => {
       this.online = true
       void this.sync()
+      this.#rewatch()
     })
     addEventListener("offline", () => (this.online = false))
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") void this.sync()
-      else {
+      if (document.visibilityState === "visible") {
+        void this.sync()
+        this.#rewatch()
+      } else {
+        this.#watchCtl?.abort()
         void this.save()
         this.setShowHidden(false)
       }
     })
     addEventListener("pagehide", () => void this.save())
-    setInterval(() => {
-      if (document.visibilityState === "visible") void this.sync()
-    }, 30_000)
+    this.#rewatch()
     this.#autolock = startAutoLock({
       idleMs: () => this.settings.idleMinutes * 60_000,
       hideGraceMs: () => this.settings.hideGraceSeconds * 1000,
@@ -553,8 +584,18 @@ class App {
   async #sync(): Promise<void> {
     this.syncing = true
     try {
+      const asked = new Set(this.feed.filter((n) => n.ask && n.pending).map((n) => n.id))
       const r = await this.nb.flush()
-      if (r.rejected.length) this.toast("The server refused a change; it was undone.", "error")
+      if (r.rejected.length) {
+        // A queued answer loses to one sent first from another device.
+        const lost = asked.size && r.rejected.every((x) => x.error === "version_conflict")
+        this.toast(
+          lost
+            ? "Already answered on another device."
+            : "The server refused a change; it was undone.",
+          "error",
+        )
+      }
       await this.nb.sync()
       this.needsLogin = null
       this.online = true
@@ -570,7 +611,45 @@ class App {
     }
   }
 
+  /**
+   * While the app is on screen, waits on the server for the next change (`/sync/wait`), so
+   * answers and results show within a second or so. Backs off on errors, syncing each time, so a
+   * server without the endpoint still syncs every 30 seconds as before.
+   */
+  #rewatch(): void {
+    this.#watchCtl?.abort()
+    const prev = this.#watching ?? Promise.resolve()
+    const ctl = new AbortController()
+    this.#watchCtl = ctl
+    this.#watching = prev.then(() => this.#watch(ctl.signal))
+  }
+
+  async #watch(signal: AbortSignal): Promise<void> {
+    const pause = (ms: number) =>
+      new Promise<void>((r) => {
+        const t = setTimeout(r, ms)
+        signal.addEventListener("abort", () => (clearTimeout(t), r()), { once: true })
+      })
+    let fails = 0
+    while (!signal.aborted && this.phase === "ready" && document.visibilityState === "visible") {
+      try {
+        const seq = await this.nb.api.waitForChange(this.nb.replica.cursor, {
+          timeoutS: 20,
+          signal,
+        })
+        fails = 0
+        if (seq > this.nb.replica.cursor) await this.sync()
+      } catch {
+        if (signal.aborted) return
+        fails++
+        await pause(Math.min(30_000, 1000 * 2 ** fails))
+        if (!signal.aborted) await this.sync()
+      }
+    }
+  }
+
   #changed(): void {
+    this.changes++
     this.#scheduleRefresh()
     this.#scheduleSave()
   }
@@ -871,6 +950,70 @@ class App {
 
   history(n: NoteView) {
     return this.nb.history(n.id)
+  }
+
+  /* ------------------------- actionable notes ------------------------ */
+
+  /**
+   * This device's key for signing answers, made on first use and kept next to the open key. A
+   * temporary device has none: a laptop shouldn't trust a key that is gone when the tab closes.
+   */
+  async #signer(): Promise<Signer | null> {
+    if (this.temporary) return null
+    let key = await this.#db.get<SigningKeyPair>("kv", "signingKey")
+    if (!key) {
+      key = generateSigningKey()
+      await this.#db.write([{ store: "kv", kv: [["signingKey", key]] }])
+    }
+    this.signingKey = await signingFingerprint(key.public)
+    return { secret: key.secret, public: key.public, device: deviceLabel(navigator.userAgent) }
+  }
+
+  /** Shows this device's fingerprint (making its key if needed), for the trust screen. */
+  async loadSigningKey(): Promise<void> {
+    await this.#signer()
+  }
+
+  /** Signs and sends an answer. False when it wasn't sent (the reason is a toast). */
+  async answer(n: NoteView, button: string, values: AskValues, macKey?: Uint8Array) {
+    const signer = await this.#signer()
+    if (!signer) {
+      this.toast("A temporary device can't answer. Use your phone.", "error")
+      return false
+    }
+    try {
+      const r = await this.nb.answer(n.id, button, values, signer, macKey ? { macKey } : {})
+      if (r === "rejected") {
+        this.toast("Already answered on another device.", "error")
+        return false
+      }
+      return true
+    } catch (e) {
+      const closed = e instanceof Error && /no longer open/.test(e.message)
+      this.toast(closed ? "This question is no longer open." : describe(e), "error")
+      return false
+    } finally {
+      this.pending = await this.nb.pendingCount()
+    }
+  }
+
+  /** The trust request a laptop's QR points to, once synced. null when it isn't here (yet). */
+  async trustRequest(noteId: string): Promise<NoteView | null> {
+    const row = this.nb.replica.notes.get(noteId)
+    if (!row || row.deletedAt !== null) return null
+    const v = await this.nb.noteView(row)
+    return v?.ask?.kind === "trust" && !v.locked ? v : null
+  }
+
+  trustThisDevice(n: NoteView, mac: string): Promise<boolean> {
+    let key: Uint8Array
+    try {
+      key = fromBase64Url(mac)
+    } catch {
+      this.toast("That isn't a Jotter trust code.", "error")
+      return Promise.resolve(false)
+    }
+    return this.answer(n, n.ask!.buttons[0]!.id, {}, key)
   }
 
   /* ---------------------------- channels ---------------------------- */

@@ -1,5 +1,6 @@
 /** JSONL import format and Markdown rendering for export and the mirror. */
 import { z } from "zod"
+import { answerLabel, askStatus } from "./ask.ts"
 import type { NoteView } from "./notebook.ts"
 
 export const ImportLine = z.object({
@@ -70,8 +71,42 @@ export function toMarkdown(note: NoteView, channel: { id: string; name: string }
     for (const a of note.attachments)
       lines.push(`  - ${yamlString(`${a.id} ${a.mime}${a.name ? " " + a.name : ""}`)}`)
   }
+  const ask = note.ask
+  if (ask) {
+    lines.push(
+      "ask:",
+      `  status: ${askStatus(ask)}`,
+      `  expires: ${new Date(ask.expiresAt).toISOString()}`,
+    )
+    if (ask.action) lines.push(`  action: ${ask.action.name}`, `  host: ${ask.action.host}`)
+    if (ask.answer) {
+      lines.push(
+        `  answer: ${yamlString(answerLabel(ask) ?? "")}`,
+        `  answered: ${new Date(ask.answer.at).toISOString()}`,
+        `  answered_by: ${yamlString(`${ask.answer.device} (${ask.answer.key})`)}`,
+      )
+    }
+    if (ask.result) lines.push(`  result: ${ask.result.status}`, `  result_by: ${ask.result.by}`)
+  }
   lines.push("---", "", note.text, "")
+  if (ask) lines.push(...askMarkdown(ask), "")
   return lines.join("\n")
+}
+
+/** The question's controls as a checklist, with the answer ticked. */
+function askMarkdown(ask: NonNullable<NoteView["ask"]>): string[] {
+  const out: string[] = []
+  const values = ask.answer?.values ?? {}
+  for (const f of ask.fields) {
+    const v = values[f.id]
+    if (f.type === "checkbox") out.push(`- [${v === true ? "x" : " "}] ${f.label}`)
+    else out.push(`- ${f.label}: ${typeof v === "string" && v !== "" ? v : "…"}`)
+  }
+  if (ask.fields.length) out.push("")
+  for (const b of ask.buttons) out.push(`- [${ask.answer?.button === b.id ? "x" : " "}] ${b.label}`)
+  if (ask.result?.text)
+    out.push("", `> ${ask.result.status} on ${ask.result.by}: ${ask.result.text}`)
+  return out
 }
 
 export function toImportLine(note: NoteView, channelName: string): ImportLine {
