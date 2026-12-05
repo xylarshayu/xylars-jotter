@@ -266,6 +266,25 @@ class App {
     return !!row && (isOpenChannel(row) || this.nb.keys.isUnlocked(channelId))
   }
 
+  /**
+   * Whether a reload into a new build would lose nothing: no draft, no edit, no pairing or
+   * trust in progress, no unlocked channel (their keys live in memory only), not temporary.
+   */
+  get reloadable(): boolean {
+    const r = this.route.view
+    return (
+      !this.temporary &&
+      this.phase !== "setup" &&
+      !this.repairing &&
+      !this.editing &&
+      !this.draft.trim() &&
+      !this.draftFiles.length &&
+      r !== "pair" &&
+      r !== "trust" &&
+      !(this.phase === "ready" && this.nb.keys.unlockedIds().length)
+    )
+  }
+
   /* ------------------------------ start ----------------------------- */
 
   async start(): Promise<void> {
@@ -825,6 +844,8 @@ class App {
 
   /** From a notification (ADR-0024): catches up, then opens the newest open question. */
   async openAsks(): Promise<void> {
+    // A sync already under way may have started before the question that woke us was asked.
+    await this.#syncing?.catch(() => {})
     await this.sync()
     const waiting = (await this.nb.asks({ status: ["open"] })).filter(
       (n) => n.ask!.kind !== "trust" && !n.locked,

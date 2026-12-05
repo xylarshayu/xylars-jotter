@@ -1,7 +1,8 @@
 /*
  * Jotter service worker.
  * - App shell: served from cache, refreshed in the background (only ever
- *   caches our own index.html, never an Access login page).
+ *   caches our own index.html, never an Access login page). When the refresh
+ *   brings a new build, open pages are told ("updated"), and move to it.
  * - /assets/*: hashed, immutable, cache-first.
  * - /api/attachments/* and /device-api/attachments/*: immutable ciphertext, cache-first (works
  *   offline), except from a temporary device (x-jot-no-store), which leaves nothing behind.
@@ -28,8 +29,10 @@ async function refreshShell() {
   const html = await res.clone().text()
   if (!html.includes('name="jot-shell"')) return
   const cache = await caches.open(SHELL)
+  const old = await cache.match("/index.html")
+  const before = old ? assetsIn(await old.text()) : null
   const assets = assetsIn(html)
-  await cache.addAll(assets)
+  await cache.addAll([...assets, "/boot.js"])
   await cache.put("/index.html", res)
   // Drop assets of older builds.
   const keep = new Set(assets)
@@ -37,6 +40,10 @@ async function refreshShell() {
     const path = new URL(req.url).pathname
     if (path.startsWith("/assets/") && !keep.has(path)) await cache.delete(req)
   }
+  // A new build is cached: each page compares its own script with these and reloads if older.
+  if (before && before.join(" ") !== assets.join(" "))
+    for (const w of await self.clients.matchAll({ type: "window", includeUncontrolled: true }))
+      w.postMessage({ type: "updated", assets })
 }
 
 self.addEventListener("install", (event) => {
@@ -123,7 +130,11 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(navigate(event))
     return
   }
-  if (url.pathname.startsWith("/assets/") || /\.(png|svg|webmanifest)$/.test(url.pathname)) {
+  if (
+    url.pathname.startsWith("/assets/") ||
+    url.pathname === "/boot.js" ||
+    /\.(png|svg|webmanifest)$/.test(url.pathname)
+  ) {
     event.respondWith(cacheFirst(SHELL, req))
   }
 })

@@ -27,6 +27,11 @@
       app.draftFiles = [...app.draftFiles, ...files]
   }
 
+  // index.html paints an outline before any script runs; it goes once the app shows itself.
+  $effect(() => {
+    if (app.phase !== "loading") document.getElementById("boot")?.remove()
+  })
+
   function onkeydown(e: KeyboardEvent) {
     if (app.phase !== "ready") return
     const typing = e.target instanceof HTMLElement && e.target.closest("input, textarea, select")

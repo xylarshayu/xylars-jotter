@@ -72,7 +72,9 @@ Everything above, and in addition:
 - **It can serve modified web app code.** Modified code could capture the open key, a locked
   passphrase the next time it is typed, and anything decrypted in the browser. This is the
   basic limit of any end-to-end encrypted web app. The service worker caches the app shell,
-  but it updates from the server, so it is no defence against this.
+  but it updates from the server, so it is no defence against this. Open pages move to a new
+  build as soon as it is cached ([ADR-0026](adr/0026-fast-start-and-updates.md)), so a modified
+  build takes effect at the next launch, not the one after.
 - It can bypass or reconfigure Access, mint device sessions, and read the ciphertext.
 
 Not affected: the CLI and the Go age recovery path don't run code served by the Worker. If

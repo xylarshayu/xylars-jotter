@@ -26,14 +26,24 @@ export class LockedError extends Error {
   }
 }
 
+// wrappedKey → "not passphrase-wrapped". Asked once per note when listing, so it is worth
+// remembering; the answer depends on nothing else. Small: one entry per channel key.
+const notPassphrase = new Map<string, boolean>()
+
 /** True only for channels that are safely readable with the open key. */
 export function isOpenChannel(row: Pick<ChannelRow, "lock" | "wrappedKey">): boolean {
   if (row.lock !== "open") return false
-  try {
-    return !isPassphraseWrapped(fromBase64(row.wrappedKey))
-  } catch {
-    return false
+  let ok = notPassphrase.get(row.wrappedKey)
+  if (ok === undefined) {
+    try {
+      ok = !isPassphraseWrapped(fromBase64(row.wrappedKey))
+    } catch {
+      ok = false
+    }
+    if (notPassphrase.size >= 256) notPassphrase.clear()
+    notPassphrase.set(row.wrappedKey, ok)
   }
+  return ok
 }
 
 export class KeyRing {

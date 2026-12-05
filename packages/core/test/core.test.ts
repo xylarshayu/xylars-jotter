@@ -60,9 +60,25 @@ describe("fail closed", () => {
     })
     expect(row.lock).toBe("open")
     expect(isOpenChannel(row)).toBe(false)
+    // Asked again (the answer is remembered per key): still not open.
+    expect(isOpenChannel(row)).toBe(false)
     const keys = new KeyRing()
     await keys.setOpenKey((await generateKeyPair()).identity)
     expect(await keys.identityFor(row)).toBeUndefined()
+  })
+
+  it("treats a channel the server marks locked as locked, even with an open-wrapped key", async () => {
+    const open = await generateKeyPair()
+    const { request } = await newChannel({ name: "x", lock: "open", openRecipient: open.recipient })
+    const row = ChannelRow.parse({
+      ...request,
+      createdAt: 1,
+      updatedAt: 1,
+      deletedAt: null,
+      seq: 1,
+    })
+    expect(isOpenChannel(row)).toBe(true)
+    expect(isOpenChannel({ ...row, lock: "locked" })).toBe(false)
   })
 
   it("rejects an open channel whose recipient doesn't match its key", async () => {

@@ -15,8 +15,22 @@
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon-180.png" />
     <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <script src="/boot.js"></script>
   </head>
   <body>
+    <!--
+      The app's outline, painted before any script runs: the installed app's splash ends at the
+      first paint, so it no longer waits for decryption. Styled in app.css (no inline styles under
+      the CSP); removed by App.svelte once the app shows itself.
+    -->
+    <div id="boot" aria-hidden="true">
+      <div class="boot-side"><span>Jotter</span></div>
+      <div class="boot-main">
+        <div class="boot-top"><span>Jotter</span></div>
+        <div class="boot-feed"></div>
+        <div class="boot-composer"><span>Write a note</span></div>
+      </div>
+    </div>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
