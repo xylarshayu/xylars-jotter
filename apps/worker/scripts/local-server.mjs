@@ -1,6 +1,7 @@
 // Starts the Worker locally (Miniflare via `wrangler dev`) with a fresh or given D1/R2 state.
 // Usage: node scripts/local-server.mjs [port] [persistDir]
 // No Cloudflare login needed. AUTH_MODE=dev only accepts localhost requests.
+// Each run gets a throwaway web push key (ADR-0024); dev mode lets it push to a local receiver.
 import { spawn, execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -21,12 +22,18 @@ execFileSync(wrangler, ["d1", "migrations", "apply", "jot", "--local", "--persis
   env,
   stdio: "ignore",
 })
+const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"])
+const vapidKey = Buffer.from(
+  JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey)),
+).toString("base64url")
 const child = spawn(
   wrangler,
   [
     "dev",
     "--var",
     "AUTH_MODE:dev",
+    "--var",
+    `VAPID_KEY:${vapidKey}`,
     "--port",
     port,
     "--ip",

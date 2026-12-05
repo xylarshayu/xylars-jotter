@@ -27,6 +27,7 @@ What each party can and cannot learn or do. Crypto details: [ADR-0001](adr/0001-
 | Old note versions                                          | ciphertext, kept as soft history                                   |
 | Pairings (5 minutes at most)                               | a one-time public key, then the open key sealed to it (age)        |
 | Pairings and paired devices (ADR-0019)                     | browser family, OS, city, times; SHA-256 of secrets and tokens     |
+| Push subscriptions (ADR-0024), if notifications are on     | the push service URL per browser, its device, last push time       |
 
 The Worker never holds a decryption key and logs no request bodies or URLs (observability is
 off).
@@ -119,6 +120,10 @@ laptop pinned by scanning its own QR code, for this exact question, before it ex
   that file, never a command from the note ([ADR-0023](adr/0023-action-listener.md)). The
   program runs without a shell and without jot's keys or the Access token in its environment.
   Its output goes into the open note only if the action's `reply` says so.
+- Notifications ([ADR-0024](adr/0024-web-push.md)) are empty pushes. The push service (Google,
+  Apple, Mozilla, Microsoft) learns when a question was asked for that browser, nothing more. The
+  notification never shows the question. Anyone with a session can make the phone buzz, at most
+  every 10 seconds, with that fixed text. The Worker pushes only to the push services' hosts.
 
 ### A stolen phone
 
@@ -222,7 +227,8 @@ protected unless both are broken. Passphrase-wrapped keys use scrypt and ChaCha2
   Answers to questions are the exception: they are signed (ADR-0022).
 - Moving a note into a locked channel does not delete its old attachment blobs in R2; they stay
   encrypted to the open channel they came from.
-- Metadata (counts, sizes, timing, channel membership) is visible to the server.
+- Metadata (counts, sizes, timing, channel membership) is visible to the server. With
+  notifications on, so are the browsers' push endpoints and which writes asked to notify.
 - Drafts in the composer stay in memory until sent or the tab closes, including drafts aimed
   at a locked channel. They are never stored.
 - A web share is held in service-worker memory until the app picks it up

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { beforeAll, describe, expect, inject, it } from "vitest"
@@ -279,6 +280,42 @@ describe("jot ask", () => {
       const r = await asking
       expect(r.code).toBe(code)
       expect(JSON.parse(r.out)).toMatchObject({ status, by: "synthetic-host", text: "synthetic" })
+    }
+  })
+})
+
+describe("jot ask: push (ADR-0024)", () => {
+  it("wakes subscribed browsers with an empty push, unless --no-notify", async () => {
+    // A stand-in push service on this machine; the dev Worker may push to 127.0.0.1 only.
+    const got: { auth: string; ttl: string; length: number }[] = []
+    const receiver = createServer((req, res) => {
+      let length = 0
+      req.on("data", (b: Buffer) => (length += b.length))
+      req.on("end", () => {
+        got.push({
+          auth: String(req.headers.authorization),
+          ttl: String(req.headers.ttl),
+          length,
+        })
+        res.writeHead(201).end()
+      })
+    })
+    await new Promise<void>((r) => receiver.listen(0, "127.0.0.1", r))
+    const endpoint = `http://127.0.0.1:${(receiver.address() as { port: number }).port}/synthetic`
+    const api = new Api({ baseUrl: inject("askServerUrl") })
+    try {
+      expect(await api.pushKey()).toMatch(/^[\w-]{87}$/)
+      await api.pushSubscribe(endpoint)
+      await ok(["ask", "Synthetic quiet question?", "-c", inbox, "--no-wait", "--no-notify"])
+      await new Promise((r) => setTimeout(r, 300))
+      expect(got).toHaveLength(0)
+      await ok(["ask", "Synthetic loud question?", "-c", inbox, "--no-wait", "--expires", "30m"])
+      expect(got).toHaveLength(1)
+      expect(got[0]!.auth).toMatch(/^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=[\w-]{87}$/)
+      expect(got[0]).toMatchObject({ ttl: "1800", length: 0 })
+    } finally {
+      await api.pushUnsubscribe(endpoint)
+      receiver.close()
     }
   })
 })

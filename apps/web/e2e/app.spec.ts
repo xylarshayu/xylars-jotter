@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { type Browser, expect, test, type Page } from "@playwright/test"
 import {
   Api,
@@ -577,6 +578,130 @@ test("answers a form: a required choice gates Submit; values reach the laptop", 
   await expect
     .poll(async () => (await mbp.view(q.id)).ask.answer?.values)
     .toEqual({ account: "Beta", note: "synthetic note text", readme: true })
+})
+
+test("notifications: a question wakes a subscribed browser; tapping opens it", async ({
+  page,
+  context,
+}) => {
+  // A stand-in push service on this machine (the dev Worker may push only to 127.0.0.1), and a
+  // browser whose PushManager hands out that endpoint: headless Chromium has no push service.
+  const pushes: { auth: string; length: number }[] = []
+  const receiver = createServer((req, res) => {
+    let length = 0
+    req.on("data", (b: Buffer) => (length += b.length))
+    req.on("end", () => {
+      pushes.push({ auth: String(req.headers.authorization), length })
+      res.writeHead(201).end()
+    })
+  })
+  await new Promise<void>((r) => receiver.listen(0, "127.0.0.1", r))
+  const endpoint = `http://127.0.0.1:${(receiver.address() as { port: number }).port}/synthetic`
+  await context.grantPermissions(["notifications"], { origin: BASE })
+  await page.addInitScript((endpoint) => {
+    const KEY = "synthetic.push"
+    // Headless Chromium reports "denied" in pages even with the permission granted.
+    Object.defineProperty(Notification, "permission", { get: () => "granted" })
+    Notification.requestPermission = async () => "granted"
+    const fake = (key: ArrayBuffer) => ({
+      endpoint,
+      options: { applicationServerKey: key, userVisibleOnly: true },
+      unsubscribe: async () => (localStorage.removeItem(KEY), true),
+    })
+    PushManager.prototype.subscribe = async function (o?: PushSubscriptionOptionsInit) {
+      const key = new Uint8Array(o!.applicationServerKey as Uint8Array)
+      localStorage.setItem(KEY, JSON.stringify([...key]))
+      return fake(key.buffer) as unknown as PushSubscription
+    }
+    PushManager.prototype.getSubscription = async function () {
+      const saved = localStorage.getItem(KEY)
+      if (!saved) return null
+      return fake(
+        new Uint8Array(JSON.parse(saved) as number[]).buffer,
+      ) as unknown as PushSubscription
+    }
+  }, endpoint)
+  try {
+    const mbp = await laptop()
+    await pasteKey(page)
+    await page.goto("/#/settings")
+    const section = page.getByTestId("notifications")
+    const toggle = section.getByRole("checkbox", { name: "Tell me when a question is waiting" })
+    await expect(toggle).not.toBeChecked()
+    await toggle.check()
+    await expect(toggle).toBeChecked()
+
+    // What `jot ask` does after posting: an empty push, signed with the server's VAPID key.
+    await mbp.nb.ask(mbp.inbox.id, "Synthetic: older question?", {
+      kind: "ask",
+      buttons: [{ id: "ok", label: "Older" }],
+    })
+    const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: newest question?", {
+      kind: "ask",
+      buttons: [{ id: "ok", label: "Newest" }],
+    })
+    expect(await mbp.nb.api.pushNotify()).toMatchObject({ sent: 1, failed: 0 })
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.auth).toMatch(/^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=[\w-]{87}$/)
+    expect(pushes[0]!.length).toBe(0)
+
+    // The service worker shows a notification that says nothing about the question. Headless
+    // Chromium can't display one, so the worker's showNotification is recorded instead.
+    const sw = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"))
+    type SwScope = {
+      shown: string[]
+      registration: { showNotification(title: string, o?: { body?: string; tag?: string }): void }
+      clients: { matchAll(o: object): Promise<{ postMessage(m: unknown): void }[]> }
+    }
+    await sw.evaluate(() => {
+      const scope = globalThis as unknown as SwScope
+      scope.shown = []
+      scope.registration.showNotification = (title, o) =>
+        void scope.shown.push(`${title} [${o?.tag}]: ${o?.body}`)
+    })
+    const cdp = await context.newCDPSession(page)
+    const regId = new Promise<string>((resolve) => {
+      cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
+        const r = e.registrations.find((x) => x.scopeURL.startsWith(BASE) && !x.isDeleted)
+        if (r) resolve(r.registrationId)
+      })
+    })
+    await cdp.send("ServiceWorker.enable")
+    await cdp.send("ServiceWorker.deliverPushMessage", {
+      origin: BASE,
+      registrationId: await regId,
+      data: "",
+    })
+    await expect
+      .poll(() => sw.evaluate(() => (globalThis as unknown as SwScope).shown))
+      .toEqual(["Jotter [jot-ask]: A question is waiting for your answer."])
+
+    // Tapping it with the app open: the worker tells the window, which opens the newest open
+    // question (not a trust request).
+    const card = page.locator(`[data-note="${q.id}"]`)
+    await sw.evaluate(async () => {
+      const scope = globalThis as unknown as SwScope
+      for (const w of await scope.clients.matchAll({ type: "window" }))
+        w.postMessage({ type: "open-asks" })
+    })
+    await expect(card.getByRole("button", { name: "Newest" })).toBeVisible()
+    await expect(page).toHaveURL(new RegExp(`#/c/${mbp.inbox.id}$`))
+    // With no window open, the worker opens /#/asks, which does the same.
+    await page.goto("/#/settings")
+    await page.goto("/#/asks")
+    await expect(card.getByRole("button", { name: "Newest" })).toBeVisible()
+    await expect(page).toHaveURL(new RegExp(`#/c/${mbp.inbox.id}$`))
+
+    // Turning it off unsubscribes here and on the server.
+    await page.goto("/#/settings")
+    await expect(toggle).toBeChecked()
+    await toggle.uncheck()
+    await expect(toggle).not.toBeChecked()
+    expect(await mbp.nb.api.pushNotify()).toMatchObject({ sent: 0, skipped: 0 })
+    expect(pushes).toHaveLength(1)
+  } finally {
+    receiver.close()
+  }
 })
 
 test("works offline: queued notes upload when back online, shell loads offline", async ({

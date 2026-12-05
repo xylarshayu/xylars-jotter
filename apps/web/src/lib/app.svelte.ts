@@ -47,6 +47,7 @@ import { Db, IdbOutbox, Persist } from "./db.ts"
 import { deviceLabel } from "./device.ts"
 import { prepareFile, shrinkPreviewImage } from "./images.ts"
 import { download, releaseAll, releaseUnreadable } from "./media.ts"
+import { disablePush, enablePush, pushState, resyncPush, type PushState } from "./push.ts"
 import { applyTheme, loadSettings, saveSettings, type Settings } from "./settings.ts"
 
 export const ALL = "all"
@@ -321,6 +322,8 @@ class App {
     this.#background()
     void this.sync().then(() => this.#warm())
     void this.#takeShare()
+    if (!this.temporary) void resyncPush(this.nb.api).catch(() => {})
+    if (location.hash === "#/asks") void this.openAsks()
   }
 
   #background(): void {
@@ -341,6 +344,10 @@ class App {
       }
     })
     addEventListener("pagehide", () => void this.save())
+    // A tapped notification, while the app is already open (sw.js).
+    navigator.serviceWorker?.addEventListener("message", (e: MessageEvent) => {
+      if ((e.data as { type?: string } | null)?.type === "open-asks") void this.openAsks()
+    })
     this.#rewatch()
     this.#autolock = startAutoLock({
       idleMs: () => this.settings.idleMinutes * 60_000,
@@ -734,6 +741,7 @@ class App {
   }
 
   #onRoute(): void {
+    if (location.hash === "#/asks" && this.phase === "ready") return void this.openAsks()
     this.route = parseHash(location.hash)
     this.#offset = 0
     this.#limit = PAGE
@@ -800,6 +808,42 @@ class App {
   channelOptions(channelId: string): void {
     this.#openPanel = true
     this.go({ view: "feed", channel: channelId })
+  }
+
+  /** From a notification (ADR-0024): catches up, then opens the newest open question. */
+  async openAsks(): Promise<void> {
+    await this.sync()
+    const waiting = (await this.nb.asks({ status: ["open"] })).filter(
+      (n) => n.ask!.kind !== "trust" && !n.locked,
+    )
+    if (waiting[0]) return this.jumpTo(waiting[0])
+    this.go({ view: "feed", channel: ALL })
+    this.toast("No questions are waiting.")
+  }
+
+  /* ------------------------------ push ------------------------------ */
+
+  pushState(): Promise<PushState> {
+    return pushState(this.nb.api)
+  }
+
+  async enablePush(): Promise<PushState> {
+    try {
+      const s = await enablePush(this.nb.api)
+      if (s === "blocked") this.toast("Notifications are blocked in this browser's site settings.")
+      return s
+    } catch (e) {
+      this.toast(
+        e instanceof ApiError ? describe(e) : "This browser couldn't turn notifications on.",
+        "error",
+      )
+      return this.pushState()
+    }
+  }
+
+  async disablePush(): Promise<PushState> {
+    await disablePush(this.nb.api)
+    return this.pushState()
   }
 
   /** Opens a search result in its channel, among the notes around it. */
@@ -1142,6 +1186,11 @@ class App {
   }
 
   async forgetDevice(then = "/"): Promise<void> {
+    // Stop notifications first, while this browser can still reach the server (ADR-0024).
+    await Promise.race([
+      disablePush(this.nb?.api ?? null).catch(() => {}),
+      new Promise((r) => setTimeout(r, 2000)),
+    ])
     this.#revoke(this.#session)
     this.#session = null
     this.#autolock?.stop()
