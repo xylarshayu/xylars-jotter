@@ -109,6 +109,16 @@ export class Api {
     return this.#json(SyncPage, `/api/sync?${q}`)
   }
 
+  /**
+   * Long-poll: resolves with the change counter as soon as it passes `since`, or with `since`
+   * after about `timeoutS` seconds (at most 20). Then call `sync`.
+   */
+  async waitForChange(since: number, opts: { timeoutS?: number; signal?: AbortSignal } = {}) {
+    const q = `since=${since}&timeout=${opts.timeoutS ?? 20}`
+    const init: RequestInit = opts.signal ? { signal: opts.signal } : {}
+    return (await this.#json(z.object({ seq: z.number().int() }), `/api/sync/wait?${q}`, init)).seq
+  }
+
   createChannel(req: CreateChannel) {
     return this.#json(ChannelRow, "/api/channels", { method: "POST", body: JSON.stringify(req) })
   }

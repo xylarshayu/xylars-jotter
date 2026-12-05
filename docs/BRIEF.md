@@ -82,6 +82,11 @@ Share Target API) and installable PWA; offline outbox; lock/unlock with auto-loc
 theme that follows the system by default with a manual toggle; bulk import (JSONL) and full
 export (Markdown + age files + JSONL).
 
+Amended 2026-12-05 ([ADR-0022](adr/0022-actionable-notes.md)): actionable notes. A note in an
+open channel can carry buttons and a small form; the owner answers from any device, the answer
+is signed with that device's key, and only laptops that pinned the key (`jot trust add`) act on
+it. CLI: `jot ask`, `jot wait`, `jot trust add|list|rm`.
+
 **Import format (JSONL), one note per line:**
 `{ "channel": "…", "created_at": "ISO-8601", "text": "…", "links": ["…"], "attachments": [{"path": "…", "mime": "…"}], "source_id": "…" }`.
 Import is idempotent by `source_id`.

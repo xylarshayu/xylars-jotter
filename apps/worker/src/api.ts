@@ -214,6 +214,30 @@ api.get("/sync", async (c) => {
   })
 })
 
+/**
+ * Long-poll on the change counter (ADR-0022): answers as soon as `users.seq` passes `since`, or
+ * after `timeout` seconds (at most 20) with `since`. Each check reads one row; waiting costs no
+ * CPU. Clients then call /sync. Fast enough for a phone's tap to reach a waiting laptop.
+ */
+export const WAIT_MAX_S = 20
+const WAIT_STEP_MS = 1000
+
+api.get("/sync/wait", async (c) => {
+  const since = Math.max(0, Number(c.req.query("since") ?? 0) | 0)
+  const timeoutMs =
+    Math.min(WAIT_MAX_S, Math.max(0, Number(c.req.query("timeout") ?? WAIT_MAX_S) || 0)) * 1000
+  const stmt = c.env.DB.prepare("SELECT seq FROM users WHERE id = ?").bind(c.get("userId"))
+  const end = Date.now() + timeoutMs
+  const signal = c.req.raw.signal as AbortSignal | undefined
+  for (;;) {
+    const seq = (await stmt.first<{ seq: number }>())?.seq ?? 0
+    if (seq > since) return c.json({ seq })
+    const left = end - Date.now()
+    if (left <= 0 || signal?.aborted) return c.json({ seq: since })
+    await new Promise((r) => setTimeout(r, Math.min(WAIT_STEP_MS, left)))
+  }
+})
+
 /* ----------------------------- channels ----------------------------- */
 
 api.post("/channels", async (c) => {

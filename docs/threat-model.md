@@ -99,6 +99,23 @@ Out of scope: an agent that can control the same browser or keyboard where the o
 a passphrase (keylogging, screen capture, reading browser memory). Don't type locked passphrases on
 a machine where an agent has that kind of access unless you accept it.
 
+### Answers to questions (actionable notes)
+
+Answers are authenticated where notes are not ([ADR-0022](adr/0022-actionable-notes.md)). A laptop
+acts on an answer only if it is signed (Ed25519 and ML-DSA-65, both checked) by a device key that
+laptop pinned by scanning its own QR code, for this exact question, before it expired.
+
+- The server, Cloudflare and agents holding the open key can read questions and answers in open
+  channels, delete them, or post misleading ones. They can't forge an answer a laptop accepts.
+  The card shows what runs where from structured fields, not from the question's text.
+- An agent with shell on a laptop can add its own key to that laptop's trust list, but it could
+  already run that laptop's commands. Other laptops are unaffected.
+- Replay: a second answer conflicts on the server, answers bind the question's nonce and expiry,
+  and a listener keeps the nonces it acted on until they expire.
+- Trust enrollment is phishable only by getting the owner to scan a code that isn't on their own
+  laptop's screen; the app says so before trusting.
+- Asks work only in open channels; nothing about them reaches locked-channel content.
+
 ### A stolen phone
 
 If the screen lock holds, the thief gets the device's encrypted storage protections and
@@ -198,6 +215,7 @@ protected unless both are broken. Passphrase-wrapped keys use scrypt and ChaCha2
 - Pairing can be phished (see "Someone on the internet"): the owner's attention at the approval
   screen is the defence.
 - Appended notes are not authenticated: anyone signed in can append to any channel.
+  Answers to questions are the exception: they are signed (ADR-0022).
 - Moving a note into a locked channel does not delete its old attachment blobs in R2; they stay
   encrypted to the open channel they came from.
 - Metadata (counts, sizes, timing, channel membership) is visible to the server.
