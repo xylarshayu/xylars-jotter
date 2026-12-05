@@ -4,14 +4,17 @@ import { type Browser, expect, test, type Page } from "@playwright/test"
 import {
   Api,
   type Ask,
+  laptopKeyClaim,
   Notebook,
+  openSecret,
+  secretRefParts,
   TRUST_TTL_MS,
   type TrustedKey,
   verifyAnswer,
   verifyTrustAnswer,
   withResult,
 } from "@jot/core"
-import { randomBytes, toBase64Url } from "@jot/crypto"
+import { generateKeyPair, randomBytes, toBase64Url } from "@jot/crypto"
 
 // Synthetic data only. One account per run (fresh local D1); tests run in order.
 const PASS = "synthetic-e2e-passphrase"
@@ -578,6 +581,100 @@ test("answers a form: a required choice gates Submit; values reach the laptop", 
   await expect
     .poll(async () => (await mbp.view(q.id)).ask.answer?.values)
     .toEqual({ account: "Beta", note: "synthetic note text", readme: true })
+})
+
+test("a secret field: masked, sent only to the laptop's pinned key, never stored", async ({
+  page,
+  context,
+}) => {
+  const PIN = "synthetic-pin-4821"
+  const mbp = await laptop()
+  const laptopKey = await generateKeyPair()
+  // Before this device trusts the laptop it has no key to encrypt to: the field says so.
+  const early = await mbp.nb.ask(mbp.inbox.id, "Synthetic: PIN for another laptop?", {
+    kind: "ask",
+    from: "synthetic-other",
+    fields: [{ type: "secret", id: "pin", label: "PIN" }],
+    buttons: [{ id: "submit", label: "Submit", style: "primary" }],
+  })
+  await pasteKey(page)
+  const earlyCard = page.locator(`[data-note="${early.id}"]`)
+  await expect(earlyCard.getByTestId("secret-note")).toContainText(
+    "This device has no key for synthetic-other",
+  )
+  await earlyCard.getByLabel("PIN").fill(PIN)
+  await expect(earlyCard.getByRole("button", { name: "Submit" })).toBeDisabled()
+
+  // `jot trust add`: the request carries the laptop's key, MACed with the code's one-time key.
+  const macKey = randomBytes(32)
+  const req = await mbp.nb.ask(mbp.inbox.id, "Synthetic trust with key", {
+    kind: "trust",
+    from: "synthetic-mbp",
+    buttons: [{ id: "trust", label: "Trust", style: "primary" }],
+    ttlMs: TRUST_TTL_MS,
+  })
+  const claim = await laptopKeyClaim(macKey, req.id, req.ask!, laptopKey.recipient)
+  await mbp.nb.updateAsk(req.id, (a) => ({ ...a, laptop: claim }))
+  await page.goto(`/#/trust/${req.id}.${toBase64Url(macKey)}`)
+  await page.getByRole("button", { name: "Trust synthetic-mbp" }).click()
+  await expect(page.getByText("Waiting for synthetic-mbp to confirm")).toBeVisible()
+  await expect.poll(async () => !!(await mbp.view(req.id)).ask.answer).toBe(true)
+  await mbp.result(req.id, "done", "trusted")
+  await page.getByRole("button", { name: "Done" }).click()
+
+  const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: PIN please", {
+    kind: "ask",
+    from: "synthetic-mbp",
+    fields: [
+      { type: "secret", id: "pin", label: "PIN", required: true },
+      { type: "secret", id: "code", label: "Code", otp: true },
+    ],
+    buttons: [{ id: "submit", label: "Submit", style: "primary" }],
+  })
+  const card = page.locator(`[data-note="${q.id}"]`)
+  const pin = card.getByLabel("PIN")
+  await expect(pin).toBeVisible({ timeout: 10_000 })
+  await expect(pin).toHaveAttribute("type", "password")
+  await expect(pin).toHaveAttribute("autocomplete", "off")
+  await expect(card.getByLabel("Code")).toHaveAttribute("autocomplete", "one-time-code")
+  await expect(card.getByTestId("secret-note").first()).toHaveText(
+    /Encrypted to synthetic-mbp only/,
+  )
+  const submit = card.getByRole("button", { name: "Submit" })
+  await expect(submit).toBeDisabled()
+  await pin.fill(PIN)
+  // Secrets never wait in the outbox: offline, Submit is off.
+  await context.setOffline(true)
+  await page.evaluate(() => dispatchEvent(new Event("offline")))
+  await expect(submit).toBeDisabled()
+  await context.setOffline(false)
+  await page.evaluate(() => dispatchEvent(new Event("online")))
+  await expect(submit).toBeEnabled()
+  await submit.click()
+  await expect(card.getByText("Waiting for synthetic-mbp…")).toBeVisible()
+  await expect(card.getByLabel("PIN")).toHaveAttribute("placeholder", "Sent")
+
+  // The laptop gets a reference, takes the upload once and opens it with its own key.
+  const v = await mbp.view(q.id)
+  const ref = v.ask.answer!.values.pin as string
+  expect(ref).toMatch(/^s1\./)
+  expect(v.ask.answer!.values.code).toBe("")
+  const body = await mbp.nb.api.takeSecret(secretRefParts(ref).id)
+  expect(
+    await openSecret({
+      identity: laptopKey.identity,
+      body: body!,
+      ref,
+      noteId: q.id,
+      ask: v.ask,
+      field: "pin",
+    }),
+  ).toBe(PIN)
+  expect(await mbp.nb.api.takeSecret(secretRefParts(ref).id)).toBeNull()
+  // Nowhere in the note, its history, or anything the browser stored.
+  expect(JSON.stringify(v)).not.toContain(PIN)
+  expect(JSON.stringify(await mbp.nb.history(q.id))).not.toContain(PIN)
+  expect(await storageDump(page)).not.toContain(PIN)
 })
 
 test("notifications: a question wakes a subscribed browser; tapping opens it", async ({

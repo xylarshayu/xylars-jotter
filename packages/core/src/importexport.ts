@@ -1,6 +1,6 @@
 /** JSONL import format and Markdown rendering for export and the mirror. */
 import { z } from "zod"
-import { answerLabel, askStatus } from "./ask.ts"
+import { answerLabel, askStatus, secretTarget } from "./ask.ts"
 import type { NoteView } from "./notebook.ts"
 
 export const ImportLine = z.object({
@@ -100,6 +100,9 @@ function askMarkdown(ask: NonNullable<NoteView["ask"]>): string[] {
   for (const f of ask.fields) {
     const v = values[f.id]
     if (f.type === "checkbox") out.push(`- [${v === true ? "x" : " "}] ${f.label}`)
+    // Only ever a reference here; the value went to one laptop and never into the note.
+    else if (f.type === "secret")
+      out.push(`- ${f.label}: (secret${v ? `, sent to ${secretTarget(ask) ?? "a laptop"}` : ""})`)
     else out.push(`- ${f.label}: ${typeof v === "string" && v !== "" ? v : "…"}`)
   }
   if (ask.fields.length) out.push("")

@@ -32,7 +32,12 @@ import {
   ASK_MAX_TTL_MS,
   askSearchText,
   askStatus,
+  checkSecretValue,
   newAskNonce,
+  SECRET_ASK_DEFAULT_TTL_MS,
+  SECRET_ASK_MAX_TTL_MS,
+  sealSecret,
+  secretTarget,
   signAnswer,
   type Signer,
 } from "./ask.ts"
@@ -684,8 +689,16 @@ export class Notebook {
   async ask(channelId: string, text: string, req: AskRequest): Promise<NoteView> {
     if (!isOpenChannel(this.channel(channelId)))
       throw new AskError("questions work only in open channels")
-    const { ttlMs = ASK_DEFAULT_TTL_MS, ...rest } = req
+    const secret = (req.fields ?? []).some((f) => f.type === "secret")
+    // A one-off question for a secret is short-lived. A menu stands for weeks: what is typed
+    // into it is uploaded only when it is run, and that upload lives minutes either way.
+    const short = secret && req.kind !== "menu"
+    const { ttlMs = short ? SECRET_ASK_DEFAULT_TTL_MS : ASK_DEFAULT_TTL_MS, ...rest } = req
     if (ttlMs <= 0 || ttlMs > ASK_MAX_TTL_MS) throw new AskError("expiry must be within 30 days")
+    if (short && ttlMs > SECRET_ASK_MAX_TTL_MS)
+      throw new AskError("a question with a secret field must expire within a day")
+    if (secret && !rest.action && !rest.from)
+      throw new AskError("a secret field needs the laptop it goes to")
     const parsed = AskSchema.safeParse({
       ...rest,
       fields: rest.fields ?? [],
@@ -702,18 +715,42 @@ export class Notebook {
     return this.addNote(channelId, text, { ask: parsed.data })
   }
 
-  /** Signs and sends an answer. Rejected by the server if someone answered first. */
+  /**
+   * Signs and sends an answer. Rejected by the server if someone answered first. Secret fields
+   * (ADR-0025) hold what the person typed: each is sealed to `secretRecipient` (the receiving
+   * laptop's pinned key) and uploaded first, and only its reference goes into the note. That
+   * needs the network: an answer with a secret is never queued with its value.
+   */
   async answer(
     id: string,
     button: string,
     values: AskValues,
     signer: Signer,
-    opts: { macKey?: Uint8Array } = {},
+    opts: { macKey?: Uint8Array; secretRecipient?: string } = {},
   ): Promise<WriteOutcome> {
     const row = this.#note(id)
     const view = await this.noteView(row)
     if (!view?.ask) throw new AskError("not a question")
     if (view.locked) throw new AskError("questions work only in open channels")
+    values = { ...values }
+    for (const f of view.ask.fields) {
+      if (f.type !== "secret") continue
+      const v = values[f.id]
+      if (typeof v !== "string" || v === "") continue
+      const err = checkSecretValue(f, v)
+      if (err) throw new AskError(err)
+      if (!opts.secretRecipient)
+        throw new AskError(`this device has no key for ${secretTarget(view.ask) ?? "that laptop"}`)
+      const sealed = await sealSecret({
+        recipient: opts.secretRecipient,
+        noteId: id,
+        ask: view.ask,
+        field: f.id,
+        value: v,
+      })
+      await this.api.putSecret(sealed.id, sealed.body)
+      values[f.id] = sealed.ref
+    }
     const answer = await signAnswer({
       noteId: id,
       text: view.text,

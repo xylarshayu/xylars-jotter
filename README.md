@@ -90,6 +90,7 @@ jot mirror --notes-dir /tmp/notes --locked-dir /tmp/notes-locked
 jot trust add                                  # once per laptop: the phone scans the code
 jot ask "Merge the synthetic PR?" -b Merge -b Hold   # notifies the phone, waits for its answer
 jot listen --once                              # runs actions listed in ~/.config/jot/actions.json
+jot ask "PIN?" --secret pin --json            # the phone's answer arrives as a one-use 600 file
 ```
 
 ### The `jot` command on macOS

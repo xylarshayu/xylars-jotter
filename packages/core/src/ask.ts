@@ -4,6 +4,8 @@
  * pinned. Everything here is pure: no network, no storage.
  */
 import {
+  decryptWith,
+  encryptTo,
   equalBytes,
   fromBase64Url,
   hmacSha256,
@@ -14,6 +16,7 @@ import {
   toBase64Url,
   verify,
 } from "@jot/crypto"
+import { SECRET_MAX, SECRET_REF_RE } from "./model.ts"
 import type { Ask, AskAnswer, AskField, AskResult, AskValues } from "./model.ts"
 
 /** How far in the future an answer's time may be, for clock skew between phone and laptop. */
@@ -23,6 +26,11 @@ export const ASK_DEFAULT_TTL_MS = 60 * 60_000
 export const ASK_MAX_TTL_MS = 30 * 24 * 3600_000
 /** Trust asks are short: the QR is on the laptop's screen while it waits. */
 export const TRUST_TTL_MS = 10 * 60_000
+/** Asks with a secret field default to a short life (ADR-0025), and can't be longer than a day. */
+export const SECRET_ASK_DEFAULT_TTL_MS = 15 * 60_000
+export const SECRET_ASK_MAX_TTL_MS = 24 * 3600_000
+/** An uploaded secret is padded to a multiple of this, so its size says nothing about the value. */
+const SECRET_PAD = 512
 
 export type AskStatus = "open" | "answered" | "received" | "done" | "failed" | "expired" | "closed"
 
@@ -55,6 +63,7 @@ export async function askRequestHash(text: string, ask: Ask): Promise<string> {
       buttons: ask.buttons,
       action: ask.action ?? null,
       from: ask.from ?? null,
+      laptop: ask.laptop,
       expiresAt: ask.expiresAt,
     }),
   )
@@ -80,6 +89,134 @@ async function trustMac(macKey: Uint8Array, noteId: string, ask: Ask, pub: strin
   )
 }
 
+async function laptopMac(macKey: Uint8Array, noteId: string, ask: Ask, recipient: string) {
+  return hmacSha256(
+    macKey,
+    enc.encode(
+      "jot-laptop-v1\n" +
+        canonicalJson({ note: noteId, nonce: ask.nonce, from: ask.from ?? null, recipient }),
+    ),
+  )
+}
+
+/**
+ * The `laptop` member of a trust ask: this laptop's public key, MACed with the QR's one-time key.
+ * The note id is known only after the note is made, so the CLI adds this in a second write.
+ */
+export async function laptopKeyClaim(
+  macKey: Uint8Array,
+  noteId: string,
+  ask: Ask,
+  recipient: string,
+): Promise<NonNullable<Ask["laptop"]>> {
+  return { recipient, mac: toBase64Url(await laptopMac(macKey, noteId, ask, recipient)) }
+}
+
+/**
+ * The laptop key in a trust ask, if the QR's one-time key vouches for it. A device pins it under
+ * `ask.from`; anything else (no key, a changed note) gives null and nothing is pinned.
+ */
+export async function verifiedLaptopKey(
+  macKey: Uint8Array,
+  noteId: string,
+  ask: Ask,
+): Promise<{ host: string; recipient: string } | null> {
+  const l = ask.laptop
+  if (ask.kind !== "trust" || !l || !ask.from) return null
+  let mac: Uint8Array
+  try {
+    mac = fromBase64Url(l.mac)
+  } catch {
+    return null
+  }
+  if (!equalBytes(mac, await laptopMac(macKey, noteId, ask, l.recipient))) return null
+  return { host: ask.from, recipient: l.recipient }
+}
+
+/** Which laptop a secret answer is encrypted to: the action's host, or the laptop asking. */
+export function secretTarget(ask: Ask): string | null {
+  return ask.action?.host ?? ask.from ?? null
+}
+
+export function hasSecretFields(ask: Ask): boolean {
+  return ask.fields.some((f) => f.type === "secret")
+}
+
+export function isSecretRef(v: unknown): v is string {
+  return typeof v === "string" && SECRET_REF_RE.test(v)
+}
+
+/** An encrypted secret, ready to upload, and the reference that goes into the signed answer. */
+export interface SealedSecret {
+  id: string
+  body: Uint8Array
+  ref: string
+}
+
+/**
+ * Encrypts one secret value to one laptop's key, bound to this note, question and field, and
+ * padded so its size is fixed. Not to the open key: agents hold that one.
+ */
+export async function sealSecret(opts: {
+  recipient: string
+  noteId: string
+  ask: Ask
+  field: string
+  value: string
+}): Promise<SealedSecret> {
+  const json = canonicalJson({
+    v: 1,
+    note: opts.noteId,
+    nonce: opts.ask.nonce,
+    field: opts.field,
+    value: opts.value,
+  })
+  const bytes = enc.encode(json)
+  const padded = new Uint8Array(Math.ceil((bytes.length + 1) / SECRET_PAD) * SECRET_PAD).fill(0x20)
+  padded.set(bytes)
+  const body = await encryptTo([opts.recipient], padded)
+  const id = toBase64Url(randomBytes(16))
+  return { id, body, ref: `s1.${id}.${await sha256Hex(body)}` }
+}
+
+export function secretRefParts(ref: string): { id: string; sha256: string } {
+  if (!SECRET_REF_RE.test(ref)) throw new Error("not a secret reference")
+  const [, id, sha256] = ref.split(".")
+  return { id: id!, sha256: sha256! }
+}
+
+/**
+ * Opens a secret this laptop took from the server. Checks it is the upload the signed answer
+ * names, that it decrypts with this laptop's key, and that it belongs to this note and field.
+ */
+export async function openSecret(opts: {
+  identity: string
+  body: Uint8Array
+  ref: string
+  noteId: string
+  ask: Ask
+  field: string
+}): Promise<string> {
+  const { sha256 } = secretRefParts(opts.ref)
+  if ((await sha256Hex(opts.body)) !== sha256) throw new Error("the secret isn't the one answered")
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(await decryptWith(opts.identity, opts.body)))
+  } catch {
+    throw new Error("the secret wasn't encrypted to this laptop")
+  }
+  const p = parsed as Record<string, unknown>
+  if (
+    p.v !== 1 ||
+    p.note !== opts.noteId ||
+    p.nonce !== opts.ask.nonce ||
+    p.field !== opts.field ||
+    typeof p.value !== "string"
+  )
+    throw new Error("the secret belongs to another question")
+  return p.value
+}
+
 export function askStatus(ask: Ask, now = Date.now()): AskStatus {
   const r = ask.result?.status
   if (r === "closed") return "closed"
@@ -93,6 +230,25 @@ export function emptyValues(fields: AskField[]): AskValues {
   const v: AskValues = {}
   for (const f of fields) v[f.id] = f.type === "checkbox" ? false : ""
   return v
+}
+
+/** Control characters (C0 and DEL), which no PIN, code or password typed on a phone has. */
+export function hasControlChars(v: string): boolean {
+  for (let i = 0; i < v.length; i++) {
+    const c = v.charCodeAt(i)
+    if (c < 0x20 || c === 0x7f) return true
+  }
+  return false
+}
+
+/** A secret field's value before it is sealed: what the person typed. */
+export function checkSecretValue(
+  f: Extract<AskField, { type: "secret" }>,
+  v: string,
+): string | null {
+  if (v.length > (f.max ?? SECRET_MAX)) return `${f.label}: too long`
+  if (hasControlChars(v)) return `${f.label}: unexpected characters`
+  return null
 }
 
 /**
@@ -111,6 +267,12 @@ export function checkValues(ask: Ask, buttonId: string, values: AskValues): stri
       continue
     }
     if (typeof v !== "string") return `${f.label}: expected text`
+    if (f.type === "secret") {
+      // Only ever a reference to the sealed upload (or empty): never the value itself.
+      if (v !== "" && !isSecretRef(v)) return `${f.label}: not sealed`
+      if (f.required && v === "" && !button.skip) return `${f.label} is required`
+      continue
+    }
     if (f.type === "choice" && v !== "" && !f.options.includes(v))
       return `${f.label}: not an option`
     if (f.type === "text" && v.length > (f.max ?? 4000)) return `${f.label}: too long`
@@ -261,7 +423,8 @@ export function askSearchText(ask: Ask): string {
   }
   if (ask.action) parts.push(ask.action.name, ask.action.host)
   if (ask.answer) {
-    for (const v of Object.values(ask.answer.values)) if (typeof v === "string") parts.push(v)
+    for (const v of Object.values(ask.answer.values))
+      if (typeof v === "string" && !isSecretRef(v)) parts.push(v)
     parts.push(ask.answer.device)
   }
   if (ask.result?.text) parts.push(ask.result.text)

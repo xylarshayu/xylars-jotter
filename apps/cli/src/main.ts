@@ -8,6 +8,7 @@ import { CryptoError } from "@jot/crypto"
 import * as asks from "./asks.ts"
 import * as cmd from "./commands.ts"
 import * as listener from "./listen.ts"
+import { sweepSecrets } from "./secrets.ts"
 import { CliError, CliExit, Context, type Io, loadConfig, writePrivate } from "./context.ts"
 import { migrate } from "./migrate.ts"
 import { writeTree } from "./tree.ts"
@@ -66,6 +67,7 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
   const open = async (opts: { requireOpenKey?: boolean } = {}) => {
     const ctx = await Context.create(io, opts)
     ctxs.push(ctx)
+    sweepSecrets(ctx)
     if (session.unlock) {
       const { channel, passphrase } = session.unlock
       session.unlock.passphrase = "" // drop it as soon as a key is unwrapped
@@ -209,14 +211,24 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .option("--text <id[:label]>", "a text field (repeatable)", collect)
     .option("--choice <id[:label]=a,b,c>", "a choice field (repeatable)", collect)
     .option("--check <id[:label]>", "a checkbox (repeatable)", collect)
-    .option("--required <id>", "a text or choice field that must be filled (repeatable)", collect)
+    .option(
+      "--secret <id[:label]>",
+      "a secret field (repeatable): masked on the phone, encrypted to this laptop (or --on's) " +
+        "only, never stored in the note. You get a path to a one-use file, not the value",
+      collect,
+    )
+    .option("--otp <id[:label]>", "a secret field for a one-time code (repeatable)", collect)
+    .option("--required <id>", "a field that must be filled (repeatable)", collect)
     .option(
       "--spec <file>",
       "buttons and fields as JSON {buttons, fields}, in any order (flags list text, then choice, then checkbox fields); - for stdin",
     )
     .option("--action <name>", "a named action for --on's listener to run (never a command)")
     .option("--on <host>", "the laptop that runs --action (see `jot listen`)")
-    .option("--expires <duration>", "how long it can be answered, e.g. 30m, 6h, 7d", "1h")
+    .option(
+      "--expires <duration>",
+      "how long it can be answered, e.g. 30m, 6h, 7d (default 1h; 15m with a secret, at most 1d)",
+    )
     .option("--timeout <duration>", "stop waiting after this; the question stays open")
     .option("--no-wait", "print the note id and return")
     .option("--no-notify", "don't send a push notification to subscribed browsers")
@@ -269,9 +281,10 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
       "run this laptop's actions when a trusted device answers an action ask for it (ADR-0023). " +
         "Actions are listed in actions.json next to config.json: " +
         '{"actions": {"<name>": {"run": ["/abs/program", "fixed arg"], "params": {"<id>": ' +
-        '{"choice": [...]} | {"text": <max>} | {"flag": true}}, "maxAge": "1h", "timeout": "2m", ' +
-        '"reply": "none" | "last-line" | "all", "menu": true}}}. Runs without a shell; params ' +
-        "arrive as JSON on stdin and as JOT_PARAM_<ID>. Buttons asked with --skip run nothing",
+        '{"choice": [...]} | {"text": <max>} | {"flag": true} | {"secret": <max>, "otp": true}}, ' +
+        '"maxAge": "1h", "timeout": "2m", "reply": "none" | "last-line" | "all", "menu": true}}}. ' +
+        "Runs without a shell; params arrive as JSON on stdin and as JOT_PARAM_<ID>, except " +
+        "secret params, which arrive on stdin only. Buttons asked with --skip run nothing",
     )
     .option("--once", "handle what is waiting, then exit")
     .option("--launchd", "print a launchd agent that keeps it running, and exit")

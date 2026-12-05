@@ -19,7 +19,9 @@ rewrite later. Do not build sign-up, billing, quotas or admin.
 1. **The server only ever stores ciphertext** for note bodies, channel names, link previews and
    attachments. Plaintext metadata is limited to ids, timestamps, sizes and a channel's lock kind.
    (Amended 2026-12-05, [ADR-0024](adr/0024-web-push.md): also the push endpoints of browsers
-   that turned on notifications, and when each was last pushed. Pushes are empty.)
+   that turned on notifications, and when each was last pushed. Pushes are empty. Amended
+   2026-12-05, [ADR-0025](adr/0025-secret-fields.md): also secret-field uploads, encrypted to one
+   laptop's own key, kept at most 5 minutes and deleted when taken.)
 2. **A private-locked channel's passphrase exists only in the owner's head.** It is never stored on
    any disk, keychain, env var, log, config file or server. It is typed into the web app and the
    derived key lives in memory only, cleared on auto-lock (default 5 min idle) and on tab hide
@@ -90,6 +92,8 @@ is signed with that device's key, and only laptops that pinned the key (`jot tru
 it. CLI: `jot ask`, `jot wait`, `jot trust add|list|rm`, and `jot listen`, which runs actions a
 laptop lists in its own allowlist ([ADR-0023](adr/0023-action-listener.md)). Optional web push
 tells the phone that a question is waiting, without saying which ([ADR-0024](adr/0024-web-push.md)).
+Secret fields (`jot ask --secret`, `--otp`) are typed on the phone and encrypted to the one laptop
+that needs them, never stored in the note ([ADR-0025](adr/0025-secret-fields.md)).
 
 **Import format (JSONL), one note per line:**
 `{ "channel": "…", "created_at": "ISO-8601", "text": "…", "links": ["…"], "attachments": [{"path": "…", "mime": "…"}], "source_id": "…" }`.

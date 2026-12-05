@@ -1,10 +1,34 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { beforeAll, describe, expect, inject, it } from "vitest"
-import { Api, askStatus, Notebook, type NoteView, type Signer, withResult } from "@jot/core"
-import { fromBase64Url, generateSigningKey, parseIdentity, signingFingerprint } from "@jot/crypto"
+import {
+  Api,
+  askStatus,
+  Notebook,
+  type NoteView,
+  type Signer,
+  secretRefParts,
+  verifiedLaptopKey,
+  withResult,
+} from "@jot/core"
+import {
+  fromBase64Url,
+  generateKeyPair,
+  generateSigningKey,
+  parseIdentity,
+  recipientOf,
+  signingFingerprint,
+} from "@jot/crypto"
 import { run } from "../src/main.ts"
 import { Context, type Io } from "../src/context.ts"
 import { resolveChannel } from "../src/commands.ts"
@@ -15,6 +39,9 @@ const PASS = "synthetic-passphrase-for-tests-only"
 const home = mkdtempSync(join(tmpdir(), "jot-cli-ask-"))
 const keyFile = join(home, "open-key.txt")
 const trustFile = join(home, ".config", "jot", "trusted-devices.json")
+const laptopKeyFile = join(home, ".config", "jot", "laptop-key.txt")
+// What the owner types into a secret field. Synthetic, and checked to appear nowhere it shouldn't.
+const PIN = "synthetic-pin-4821"
 
 function makeIo(stdin = "", env: Record<string, string> = {}) {
   const out: string[] = []
@@ -37,8 +64,8 @@ function makeIo(stdin = "", env: Record<string, string> = {}) {
   return { io, out, err }
 }
 
-async function jot(args: string[], stdin = "") {
-  const { io, out, err } = makeIo(stdin)
+async function jot(args: string[], stdin = "", env: Record<string, string> = {}) {
+  const { io, out, err } = makeIo(stdin, env)
   const code = await run(args, io)
   return { code, out: out.join("\n"), err: err.join("\n") }
 }
@@ -349,6 +376,16 @@ describe("jot trust", () => {
       device: "Synthetic tablet",
     })
     expect(statSync(trustFile).mode & 0o777).toBe(0o600)
+    // The laptop's own key came with the request, vouched for by the code's MAC key: the phone
+    // pins it for secret fields. A different MAC key vouches for nothing.
+    expect(statSync(laptopKeyFile).mode & 0o777).toBe(0o600)
+    const recipient = await recipientOf(parseIdentity(readFileSync(laptopKeyFile, "utf8")))
+    expect(await verifiedLaptopKey(fromBase64Url(mac), noteId, q.ask!)).toEqual({
+      host: "synthetic-mbp",
+      recipient,
+    })
+    expect(await verifiedLaptopKey(new Uint8Array(32), noteId, q.ask!)).toBeNull()
+    expect(JSON.stringify(q)).not.toContain("AGE-SECRET-KEY")
     const list = await ok(["trust", "list"])
     expect(list).toContain("tablet")
     expect(list).toContain(p.fingerprint)
@@ -362,6 +399,138 @@ describe("jot trust", () => {
     expect(await ok(["trust", "rm", "tablet"])).toContain("removed tablet")
     expect(await ok(["trust", "list"])).not.toContain("tablet")
     expect((await jot(["trust", "rm", "tablet"])).code).toBe(1)
+  })
+})
+
+describe("jot ask: secret fields (ADR-0025)", () => {
+  const laptopRecipient = async () =>
+    recipientOf(parseIdentity(readFileSync(laptopKeyFile, "utf8")))
+
+  it("needs this laptop's key, and defaults to a short expiry", async () => {
+    const none = await jot(["ask", "-c", inbox, "--secret", "pin", "--no-wait", "x"], "", {
+      JOT_LAPTOP_KEY_FILE: join(home, "no-such-key.txt"),
+    })
+    expect(none.code).toBe(1)
+    expect(none.err).toContain("jot trust add")
+    const id = (
+      await ok(["ask", "-c", inbox, "--otp", "code:Code", "--no-wait", "Synthetic otp"])
+    ).trim()
+    const q = await question(trusted, "Synthetic otp")
+    expect(q.id).toBe(id)
+    expect(q.ask!.fields).toEqual([
+      { type: "secret", id: "code", label: "Code", max: 256, otp: true },
+    ])
+    const left = q.ask!.expiresAt - Date.now()
+    expect(left).toBeGreaterThan(14 * 60_000)
+    expect(left).toBeLessThanOrEqual(15 * 60_000)
+    const long = await jot(["ask", "-c", inbox, "--secret", "pin", "--expires", "2d", "x"])
+    expect(long.err).toContain("within a day")
+  })
+
+  it("hands a waiting agent a one-use file, and the value goes nowhere else", async () => {
+    const asking = jot([
+      "ask",
+      "-c",
+      inbox,
+      "--secret",
+      "pin:PIN",
+      "--required",
+      "pin",
+      "--json",
+      "--timeout",
+      "40s",
+      "Synthetic: PIN please",
+    ])
+    const q = await question(trusted, "Synthetic: PIN please")
+    const secretRecipient = await laptopRecipient()
+    expect(
+      await trusted.nb.answer(q.id, "submit", { pin: PIN }, trusted.signer, { secretRecipient }),
+    ).toBe("sent")
+    const r = await asking
+    expect(r.code).toBe(0)
+    expect(r.out).not.toContain(PIN)
+    const out = JSON.parse(r.out) as { values: { pin: { secretFile: string; expiresAt: string } } }
+    const file = out.values.pin.secretFile
+    expect(readFileSync(file, "utf8")).toBe(PIN)
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(statSync(join(file, "..")).mode & 0o777).toBe(0o700)
+    expect(Date.parse(out.values.pin.expiresAt) - Date.now()).toBeLessThanOrEqual(5 * 60_000)
+
+    // The note holds a reference only; the server's copy is gone once taken.
+    await trusted.nb.sync()
+    const [view] = (await trusted.nb.asks()).filter((n) => n.id === q.id)
+    expect(JSON.stringify(view)).not.toContain(PIN)
+    const ref = view!.ask!.answer!.values.pin as string
+    expect(await trusted.nb.api.takeSecret(secretRefParts(ref).id)).toBeNull()
+    for (const args of [
+      ["read", q.id, "--json"],
+      ["read", q.id],
+      ["list", "-c", inbox],
+    ])
+      expect(await ok(args)).not.toContain(PIN)
+    expect(await ok(["read", q.id])).toContain("PIN: (secret)")
+    expect((await trusted.nb.search("synthetic-pin")).length).toBe(0)
+    const dir = join(home, "secret-export")
+    await ok(["export", dir])
+    const all = (d: string): string[] =>
+      readdirSync(d, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory() ? all(join(d, e.name)) : [readFileSync(join(d, e.name), "utf8")],
+      )
+    const exported = all(dir).join("\n")
+    expect(exported).toContain("Synthetic: PIN please")
+    expect(exported).toContain("PIN: (secret, sent to synthetic-mbp)")
+    expect(exported).not.toContain(PIN)
+  })
+
+  it("prints a path in plain output, and a reaper deletes the file", async () => {
+    const asking = jot(
+      ["ask", "-c", inbox, "--secret", "pin", "--timeout", "40s", "Synthetic: plain PIN"],
+      "",
+      { JOT_SECRET_FILE_TTL_MS: "1000" },
+    )
+    const q = await question(trusted, "Synthetic: plain PIN")
+    const secretRecipient = await laptopRecipient()
+    await trusted.nb.answer(q.id, "submit", { pin: PIN }, trusted.signer, { secretRecipient })
+    const r = await asking
+    expect(r.code).toBe(0)
+    expect(r.out).not.toContain(PIN)
+    const file = /^pin: \(secret\) (.+)$/m.exec(r.out)![1]!
+    expect(readFileSync(file, "utf8")).toBe(PIN)
+    expect(r.err).toContain("rm -f")
+    const deadline = Date.now() + 10_000
+    while (existsSync(file) && Date.now() < deadline)
+      await new Promise((res) => setTimeout(res, 200))
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it("refuses a secret sealed to another key, which reopens the question", async () => {
+    const asking = jot([
+      "ask",
+      "-c",
+      inbox,
+      "--secret",
+      "pin",
+      "--json",
+      "--timeout",
+      "40s",
+      "Synthetic: wrong key",
+    ])
+    const q = await question(trusted, "Synthetic: wrong key")
+    const other = (await generateKeyPair()).recipient
+    await trusted.nb.answer(q.id, "submit", { pin: PIN }, trusted.signer, {
+      secretRecipient: other,
+    })
+    const again = await question(trusted, "Synthetic: wrong key")
+    expect(again.ask!.result).toMatchObject({ status: "rejected" })
+    expect(again.ask!.result!.text).toContain("wasn't encrypted to this laptop")
+    await trusted.nb.answer(q.id, "submit", { pin: PIN }, trusted.signer, {
+      secretRecipient: await laptopRecipient(),
+    })
+    const r = await asking
+    expect(r.code).toBe(0)
+    expect(r.err).toContain("refused an answer: pin: the secret wasn't encrypted to this laptop")
+    const file = (JSON.parse(r.out) as { values: { pin: { secretFile: string } } }).values.pin
+    expect(readFileSync(file.secretFile, "utf8")).toBe(PIN)
   })
 })
 
@@ -643,6 +812,53 @@ exit "$2"
     ctx.nb.keys.clear()
     expect(runs()).toBe(before + 1)
     expect(out.join("\n")).toMatch(/synthetic-live {2}✓ exit 0/)
+  })
+
+  it("gives a secret param to the program on stdin only, and redacts it from the reply", async () => {
+    const echo = join(home, "synthetic-echo.sh")
+    // A careless program that prints what it was given.
+    writeFileSync(
+      echo,
+      `#!/bin/sh
+PATH=/usr/bin:/bin
+cat > "$1/stdin.json"
+env | sort > "$1/env.txt"
+echo "got $(sed -n 's/.*"pin":"\\([^"]*\\)".*/\\1/p' "$1/stdin.json")"
+`,
+      { mode: 0o755 },
+    )
+    writeActions({
+      "synthetic-secret": {
+        run: [echo, outDir],
+        params: { pin: { secret: 64, label: "PIN", required: true, otp: true } },
+        reply: "all",
+        menu: { channel: inbox, text: "Synthetic: unlock with PIN" },
+      },
+    })
+    expect((await ok(["listen", "--once"])).trim()).toMatch(/synthetic-secret {2}menu posted/)
+    await trusted.nb.sync()
+    const m = (await trusted.nb.asks()).find(
+      (n) => n.ask!.kind === "menu" && n.ask!.action?.name === "synthetic-secret",
+    )!
+    expect(m.ask!.fields).toEqual([
+      { type: "secret", id: "pin", label: "PIN", max: 64, otp: true, required: true },
+    ])
+    const secretRecipient = await recipientOf(parseIdentity(readFileSync(laptopKeyFile, "utf8")))
+    expect(
+      await trusted.nb.answer(m.id, "run", { pin: PIN }, trusted.signer, { secretRecipient }),
+    ).toBe("sent")
+    const r = await jot(["listen", "--once"])
+    expect(r.code).toBe(0)
+    expect(r.out).not.toContain(PIN)
+    expect(JSON.parse(readFileSync(join(outDir, "stdin.json"), "utf8")).params).toEqual({
+      pin: PIN,
+    })
+    const env = readFileSync(join(outDir, "env.txt"), "utf8")
+    expect(env).not.toContain(PIN)
+    expect(env).not.toContain("JOT_PARAM_PIN")
+    const a = await current(trusted, m.id)
+    expect(a.result).toMatchObject({ status: "done", text: "got •••" })
+    expect(JSON.stringify(a)).not.toContain(PIN)
   })
 
   it("prints a launchd agent that holds no keys", async () => {
