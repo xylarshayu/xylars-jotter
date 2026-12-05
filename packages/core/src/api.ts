@@ -293,6 +293,26 @@ export class Api {
   }
 
   /** Wakes the owner's subscribed browsers; `ttl` is how long a push may wait, in seconds. */
+  /** Stores one sealed secret for a few minutes (ADR-0025). */
+  async putSecret(id: string, body: Uint8Array): Promise<void> {
+    await this.#req(`/api/secrets/${id}`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: body as Uint8Array<ArrayBuffer>,
+    })
+  }
+
+  /** Takes a sealed secret: the server deletes it as it answers. null once taken or expired. */
+  async takeSecret(id: string): Promise<Uint8Array | null> {
+    try {
+      const res = await this.#req(`/api/secrets/${id}/take`, { method: "POST" })
+      return new Uint8Array(await res.arrayBuffer())
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null
+      throw e
+    }
+  }
+
   pushNotify(opts: { ttl?: number } = {}) {
     return this.#json(PushResult, "/api/push/notify", {
       method: "POST",

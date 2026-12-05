@@ -257,6 +257,11 @@ export type AttachmentRef = z.output<typeof AttachmentRef>
 /** A button, field or option id, and an action or host name: short and plain. */
 export const ASK_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const askName = z.string().regex(ASK_NAME_RE)
+
+/** Longest secret value, in characters. */
+export const SECRET_MAX = 256
+/** What a secret field's value is in an answer: `s1.<upload id>.<sha256 of the upload>`. */
+export const SECRET_REF_RE = /^s1\.[A-Za-z0-9_-]{22}\.[0-9a-f]{64}$/
 const label = z.string().min(1).max(200)
 
 export const AskButton = z.object({
@@ -288,6 +293,19 @@ export const AskField = z.discriminatedUnion("type", [
     required: z.boolean().optional(),
   }),
   z.object({ type: z.literal("checkbox"), id: askName, label }),
+  /**
+   * A PIN or one-time code (ADR-0025). The value never enters the note: the device encrypts it to
+   * the receiving laptop's own key and the answer holds only a reference (`SECRET_REF_RE`).
+   */
+  z.object({
+    type: z.literal("secret"),
+    id: askName,
+    label,
+    /** A one-time code: the phone may offer one from an SMS. */
+    otp: z.boolean().optional(),
+    required: z.boolean().optional(),
+    max: z.number().int().positive().max(SECRET_MAX).optional(),
+  }),
 ])
 export type AskField = z.output<typeof AskField>
 
@@ -338,6 +356,13 @@ export const Ask = z.object({
   action: z.object({ name: askName, host: askName }).optional(),
   /** The laptop asking (trust asks show it). */
   from: askName.optional(),
+  /**
+   * Trust asks: the asking laptop's own public key, for secrets sent to it (ADR-0025). `mac` ties
+   * it to the QR's one-time key, so the phone pins it only if the note wasn't changed in between.
+   */
+  laptop: z
+    .object({ recipient: z.string().min(10).max(4000), mac: z.string().max(100) })
+    .optional(),
   expiresAt: ms,
   answer: AskAnswer.optional(),
   result: AskResult.optional(),
