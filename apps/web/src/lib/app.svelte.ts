@@ -71,6 +71,8 @@ export interface Toast {
 
 const PAGE = 60
 const MAX_FILE_MB = Math.floor(MAX_ATTACHMENT_PLAIN_BYTES / 1024 / 1024)
+/** Tells this app's other windows that a laptop key was pinned (no key in the message). */
+const LAPTOPS_CHANNEL = "jot-laptops"
 
 export function parseHash(h: string): Route {
   if (h === "#/settings") return { view: "settings" }
@@ -292,7 +294,7 @@ class App {
       }
       await this.nb.keys.setOpenKey(key)
       this.nb.importPlainCache(plain)
-      this.laptops = (await this.#db.get<Record<string, string>>("kv", "laptops")) ?? {}
+      await this.#loadLaptops()
     } catch {
       this.phase = "failed"
       return
@@ -340,6 +342,8 @@ class App {
     addEventListener("offline", () => (this.online = false))
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
+        // Another window (a camera-opened trust link) may have pinned a laptop meanwhile.
+        void this.#loadLaptops().catch(() => {})
         void this.sync()
         this.#rewatch()
       } else {
@@ -349,6 +353,10 @@ class App {
       }
     })
     addEventListener("pagehide", () => void this.save())
+    // A laptop pinned in another window of this app (#trust).
+    if (typeof BroadcastChannel === "function")
+      new BroadcastChannel(LAPTOPS_CHANNEL).onmessage = () =>
+        void this.#loadLaptops().catch(() => {})
     // A tapped notification, while the app is already open (sw.js).
     navigator.serviceWorker?.addEventListener("message", (e: MessageEvent) => {
       if ((e.data as { type?: string } | null)?.type === "open-asks") void this.openAsks()
@@ -1023,6 +1031,11 @@ class App {
     await this.#signer()
   }
 
+  /** Laptop keys pinned by `jot trust add`, as stored: any window of this app may have added one. */
+  async #loadLaptops(): Promise<void> {
+    this.laptops = (await this.#db.get<Record<string, string>>("kv", "laptops")) ?? {}
+  }
+
   /** The pinned key of the laptop a question's secret fields go to, if this device has it. */
   secretRecipient(n: NoteView): string | null {
     const host = n.ask ? secretTarget(n.ask) : null
@@ -1039,6 +1052,7 @@ class App {
     // Secret values are encrypted to that laptop and uploaded now, so they need the network:
     // nothing secret ever waits in the outbox.
     const secret = n.ask?.fields.some((f) => f.type === "secret" && values[f.id])
+    if (secret) await this.#loadLaptops()
     const secretRecipient = this.secretRecipient(n)
     if (secret && !secretRecipient) {
       this.toast(
@@ -1094,10 +1108,16 @@ class App {
     const laptop = await verifiedLaptopKey(macKey, n.id, n.ask!)
     if (!(await this.answer(n, n.ask!.buttons[0]!.id, {}, macKey))) return false
     if (laptop && !this.temporary) {
+      await this.#loadLaptops()
       const before = this.laptops[laptop.host]
       const laptops = { ...this.laptops, [laptop.host]: laptop.recipient }
       await this.#db.write([{ store: "kv", kv: [["laptops", laptops]] }])
       this.laptops = laptops
+      if (typeof BroadcastChannel === "function") {
+        const bc = new BroadcastChannel(LAPTOPS_CHANNEL)
+        bc.postMessage("pinned")
+        bc.close()
+      }
       if (before && before !== laptop.recipient)
         this.toast(`${laptop.host} has a new key; secrets now go to the new one.`)
     }

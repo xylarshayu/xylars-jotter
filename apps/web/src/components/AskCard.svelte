@@ -49,7 +49,15 @@
   const secretKey = $derived(secrets.length ? app.secretRecipient(note) : null)
   const SAMPLE_REF = `s1.${"A".repeat(22)}.${"0".repeat(64)}`
 
+  /** What a button sends: a skip button (Decline) never seals or sends a secret. */
+  function outgoing(b: AskButton): AskValues {
+    const v = $state.snapshot(values)
+    if (b.skip) for (const f of secrets) v[f.id] = ""
+    return v
+  }
+
   function problem(b: AskButton): string | null {
+    const values = outgoing(b)
     const probe = { ...values }
     for (const f of secrets) {
       const v = String(values[f.id] ?? "")
@@ -73,7 +81,7 @@
   async function send(b: AskButton) {
     confirming = null
     sending = true
-    await app.answer(note, b.id, $state.snapshot(values))
+    await app.answer(note, b.id, outgoing(b))
     // Gone from memory whether it was sent or not; the person types it again to retry.
     for (const f of secrets) values[f.id] = ""
     sending = false

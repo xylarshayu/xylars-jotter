@@ -202,7 +202,7 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .option("-c, --channel <channel>", "open channel name or id")
     .option(
       "-b, --button <label>",
-      "a button (repeatable; default OK, or Submit with fields)",
+      "a button (repeatable; default OK, or Submit and Decline with fields)",
       collect,
     )
     .option("--danger <label>", "a button that asks to confirm, shown in red (repeatable)", collect)
