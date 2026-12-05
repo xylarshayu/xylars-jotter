@@ -53,7 +53,9 @@
 
 <div class="setup">
   <div class="card">
-    <div class="brand"><span class="mark" aria-hidden="true"></span>Xylar's Jotter</div>
+    <div class="brand">
+      <img class="mark" src="/icon.svg" alt="" width="30" height="30" />Xylar's Jotter
+    </div>
 
     {#if pairing}
       <PairNew {temporary} onclose={() => (pairing = false)} />
@@ -201,10 +203,8 @@
     font-size: 1.2rem;
   }
   .mark {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: var(--accent);
+    flex: none;
+    display: block;
   }
   h1 {
     margin: 12px 0 0;

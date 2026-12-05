@@ -16,7 +16,7 @@
  */
 const SHELL = "jot-shell-v1"
 const FILES = "jot-files-v1"
-const STATIC = /\.(png|svg|webmanifest)$/
+const STATIC = /\.(png|svg|ico|webmanifest)$/
 let pendingShare = null
 
 function assetsIn(html) {
