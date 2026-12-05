@@ -87,6 +87,9 @@ printf 'a synthetic passphrase\n' | jot channels create Vault --locked
 echo "appended without unlocking" | jot add -c <vault-id>   # id from `jot channels`
 printf 'a synthetic passphrase\n' | jot unlock Vault list -c Vault   # passphrase on stdin only
 jot mirror --notes-dir /tmp/notes --locked-dir /tmp/notes-locked
+jot trust add                                  # once per laptop: the phone scans the code
+jot ask "Merge the synthetic PR?" -b Merge -b Hold   # waits for a trusted device's answer
+jot listen --once                              # runs actions listed in ~/.config/jot/actions.json
 ```
 
 ### The `jot` command on macOS

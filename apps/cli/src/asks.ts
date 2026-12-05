@@ -79,7 +79,7 @@ function saveTrust(ctx: Local, devices: TrustedDevice[]): void {
   writePrivate(trustPath(ctx), JSON.stringify({ v: 1, devices }, null, 2) + "\n")
 }
 
-function trustedKeys(ctx: Local): TrustedKey[] {
+export function trustedKeys(ctx: Local): TrustedKey[] {
   return loadTrust(ctx).map(({ name, fingerprint, public: pub }) => ({
     name,
     fingerprint,

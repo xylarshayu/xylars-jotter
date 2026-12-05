@@ -1,11 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { beforeAll, describe, expect, inject, it } from "vitest"
 import { Api, askStatus, Notebook, type NoteView, type Signer, withResult } from "@jot/core"
 import { fromBase64Url, generateSigningKey, parseIdentity, signingFingerprint } from "@jot/crypto"
 import { run } from "../src/main.ts"
-import type { Io } from "../src/context.ts"
+import { Context, type Io } from "../src/context.ts"
+import { resolveChannel } from "../src/commands.ts"
+import { listen } from "../src/listen.ts"
 
 // Synthetic data only. Its own HOME, so its trust file and replica are separate from cli.test.ts.
 const PASS = "synthetic-passphrase-for-tests-only"
@@ -323,5 +325,296 @@ describe("jot trust", () => {
     expect(await ok(["trust", "rm", "tablet"])).toContain("removed tablet")
     expect(await ok(["trust", "list"])).not.toContain("tablet")
     expect((await jot(["trust", "rm", "tablet"])).code).toBe(1)
+  })
+})
+
+describe("jot listen", () => {
+  const actionsFile = join(home, ".config", "jot", "actions.json")
+  const outDir = join(home, "synthetic-action-out")
+  const script = join(home, "synthetic-action.sh")
+  // A stand-in for an allowlisted program: records what it was given, prints two lines.
+  const SCRIPT = `#!/bin/sh
+PATH=/usr/bin:/bin
+cat > "$1/stdin.json"
+env | sort > "$1/env.txt"
+echo "$#" > "$1/argc.txt"
+echo run >> "$1/runs.txt"
+echo "synthetic working"
+echo "Synthetic approved until 06:00"
+exit "$2"
+`
+  const writeActions = (actions: unknown) =>
+    writeFileSync(actionsFile, JSON.stringify({ actions }), { mode: 0o600 })
+  const runs = () => {
+    const f = join(outDir, "runs.txt")
+    return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").length : 0
+  }
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const askFor = async (
+    text: string,
+    action: string,
+    host = "synthetic-mbp",
+    extra: string[] = [],
+  ) =>
+    (
+      await ok(["ask", "-c", inbox, "--action", action, "--on", host, "--no-wait", ...extra, text])
+    ).trim()
+  const current = async (p: Phone, id: string) => {
+    await p.nb.sync()
+    return (await p.nb.asks()).find((n) => n.id === id)!.ask!
+  }
+
+  beforeAll(() => {
+    mkdirSync(outDir, { recursive: true })
+    writeFileSync(script, SCRIPT, { mode: 0o755 })
+  })
+
+  it("needs an actions file whose programs are absolute paths, and nothing it doesn't know", async () => {
+    const none = await jot(["listen", "--once"])
+    expect(none.code).toBe(1)
+    expect(none.err).toContain("actions.json")
+    writeActions({ "synthetic-x": { run: ["synthetic-action.sh"] } })
+    expect((await jot(["listen", "--once"])).err).toContain("absolute path")
+    writeActions({ "synthetic-x": { run: [script], command: "synthetic" } })
+    expect((await jot(["listen", "--once"])).err).toMatch(/synthetic-x/)
+    writeActions({ "Not A Name": { run: [script] } })
+    expect((await jot(["listen", "--once"])).code).toBe(1)
+  })
+
+  it("runs an allowlisted action once: no shell, params on stdin and env, no jot secrets", async () => {
+    writeActions({
+      "synthetic-approve": {
+        run: [script, outDir, "0"],
+        params: { project: { choice: ["alpha", "beta"] }, prompt: { text: 200 } },
+        reply: "last-line",
+      },
+    })
+    const id = await askFor("Synthetic: approve?", "synthetic-approve", undefined, [
+      "--choice",
+      "project=alpha,beta",
+      "--text",
+      "prompt",
+    ])
+    await trusted.nb.sync()
+    // Shell syntax in a value stays a value: nothing parses it.
+    const prompt = "synthetic $(echo injected); `echo injected` && echo injected"
+    const values = { project: "beta", prompt }
+    expect(await trusted.nb.answer(id, "submit", values, trusted.signer)).toBe("sent")
+
+    const r = await jot(["listen", "--once"])
+    expect(r.code).toBe(0)
+    expect(r.out).toContain("Listening as synthetic-mbp · actions: synthetic-approve")
+    expect(r.out).toMatch(/synthetic-approve {2}← phone {2}running…/)
+    expect(r.out).toMatch(/synthetic-approve {2}✓ exit 0/)
+    // The log holds neither the values nor the output.
+    expect(r.out).not.toContain("injected")
+    expect(r.out).not.toContain("approved until")
+
+    expect(readFileSync(join(outDir, "argc.txt"), "utf8").trim()).toBe("2")
+    expect(JSON.parse(readFileSync(join(outDir, "stdin.json"), "utf8"))).toMatchObject({
+      action: "synthetic-approve",
+      host: "synthetic-mbp",
+      button: "submit",
+      params: values,
+      note: id,
+      device: "phone",
+    })
+    const env = readFileSync(join(outDir, "env.txt"), "utf8")
+    expect(env).toContain(`JOT_PARAM_PROMPT=${prompt}`)
+    expect(env).toContain("JOT_PARAM_PROJECT=beta")
+    expect(env).toContain("JOT_ACTION=synthetic-approve")
+    expect(env).not.toContain("JOT_OPEN_KEY_FILE")
+    expect(env).not.toContain("JOT_SERVER")
+
+    const w = await jot(["wait", id, "--json"])
+    expect(w.code).toBe(0)
+    expect(JSON.parse(w.out)).toMatchObject({
+      status: "done",
+      by: "synthetic-mbp",
+      text: "Synthetic approved until 06:00",
+    })
+    expect(runs()).toBe(1)
+    await ok(["listen", "--once"])
+    expect(runs()).toBe(1)
+
+    // Someone with the open key (or a server rolling the note back) puts the signed answer
+    // back without its result: the laptop remembers the nonce and doesn't run it again.
+    await trusted.nb.sync()
+    await trusted.nb.updateAsk(id, (a) => {
+      const back = { ...a }
+      delete back.result
+      return back
+    })
+    const again = await jot(["listen", "--once"])
+    expect(again.out).toContain("already handled")
+    expect(runs()).toBe(1)
+    expect((await current(trusted, id)).result).toMatchObject({
+      status: "failed",
+      text: "already handled; not run again",
+    })
+  })
+
+  it("refuses untrusted devices, unknown actions, stale answers and values the config doesn't allow", async () => {
+    writeActions({
+      "synthetic-approve": {
+        run: [script, outDir, "0"],
+        params: { project: { choice: ["alpha", "beta"] } },
+      },
+      "synthetic-stale": { run: [script, outDir, "0"], maxAge: "1s" },
+      "synthetic-fails": { run: [script, outDir, "3"], reply: "last-line" },
+    })
+    const before = runs()
+    const stranger = await phone("Synthetic stranger")
+    // The note's form offers "gamma"; the config doesn't.
+    const choice = await askFor("Synthetic L1", "synthetic-approve", undefined, [
+      "--choice",
+      "project=alpha,gamma",
+    ])
+    const unknown = await askFor("Synthetic L2", "synthetic-nope")
+    const other = await askFor("Synthetic L3", "synthetic-approve", "synthetic-other")
+    const stale = await askFor("Synthetic L4", "synthetic-stale")
+    const skip = await askFor("Synthetic L5", "synthetic-approve", undefined, [
+      "-b",
+      "Approve",
+      "--skip",
+      "Ignore",
+    ])
+    const untrusted = await askFor("Synthetic L6", "synthetic-approve")
+    await trusted.nb.sync()
+    await stranger.nb.sync()
+    const s = trusted.signer
+    expect(await trusted.nb.answer(choice, "submit", { project: "gamma" }, s)).toBe("sent")
+    expect(await trusted.nb.answer(unknown, "ok", {}, s)).toBe("sent")
+    expect(await trusted.nb.answer(other, "ok", {}, s)).toBe("sent")
+    expect(await trusted.nb.answer(stale, "ok", {}, s)).toBe("sent")
+    expect(await trusted.nb.answer(skip, "ignore", {}, s)).toBe("sent")
+    expect(await stranger.nb.answer(untrusted, "ok", {}, stranger.signer)).toBe("sent")
+    await sleep(1200)
+
+    expect((await jot(["listen", "--once"])).code).toBe(0)
+    expect(runs()).toBe(before)
+    expect((await current(trusted, choice)).result).toMatchObject({
+      status: "failed",
+      text: "project: not an allowed choice",
+    })
+    expect((await current(trusted, unknown)).result?.text).toContain(
+      "no action called synthetic-nope",
+    )
+    // Another laptop's action: not this listener's to touch.
+    const o = await current(trusted, other)
+    expect(o.result).toBeUndefined()
+    expect(askStatus(o)).toBe("answered")
+    expect((await current(trusted, stale)).result?.text).toMatch(/takes answers up to 1s old/)
+    const sk = await current(trusted, skip)
+    expect(askStatus(sk)).toBe("closed")
+    expect(sk.result?.text).toBe("Ignore: nothing ran")
+    // Untrusted: rejected and open again for a trusted device.
+    const u = await current(trusted, untrusted)
+    expect(u.result).toMatchObject({ status: "rejected" })
+    expect(askStatus(u)).toBe("open")
+
+    // A failing program: failed, with its last line as the reply.
+    const failing = await askFor("Synthetic L7", "synthetic-fails")
+    await trusted.nb.sync()
+    expect(await trusted.nb.answer(failing, "ok", {}, s)).toBe("sent")
+    await ok(["listen", "--once"])
+    expect(runs()).toBe(before + 1)
+    expect((await current(trusted, failing)).result).toMatchObject({
+      status: "failed",
+      text: "exit 3: Synthetic approved until 06:00",
+    })
+  })
+
+  it("keeps a menu note armed from the config, and re-arms it after each run", async () => {
+    writeActions({
+      "synthetic-menu": {
+        run: [script, outDir, "0"],
+        params: {
+          project: { choice: ["alpha", "beta"], label: "Project", required: true },
+          prompt: { text: 300, label: "Prompt", multiline: true },
+        },
+        menu: { channel: inbox, text: "Synthetic: start a thread", button: "Start" },
+      },
+    })
+    const menus = async () => {
+      await trusted.nb.sync()
+      return (await trusted.nb.asks()).filter(
+        (n) => n.ask!.kind === "menu" && n.ask!.action?.name === "synthetic-menu",
+      )
+    }
+    expect((await ok(["listen", "--once"])).trim()).toMatch(/synthetic-menu {2}menu posted/)
+    const [m] = await menus()
+    expect(m!.text).toBe("Synthetic: start a thread")
+    expect(m!.ask!.fields.map((f) => [f.id, f.type])).toEqual([
+      ["project", "choice"],
+      ["prompt", "text"],
+    ])
+    expect(m!.ask!.buttons).toEqual([{ id: "run", label: "Start", style: "primary" }])
+    const before = runs()
+
+    for (const project of ["alpha", "beta"]) {
+      const [cur] = await menus()
+      const nonce = cur!.ask!.nonce
+      const values = { project, prompt: `synthetic ${project}` }
+      expect(await trusted.nb.answer(cur!.id, "run", values, trusted.signer)).toBe("sent")
+      await ok(["listen", "--once"])
+      const after = await menus()
+      expect(after).toHaveLength(1)
+      const a = after[0]!.ask!
+      expect(a.nonce).not.toBe(nonce)
+      expect(a.answer).toBeUndefined()
+      expect(a.result?.status).toBe("done")
+      expect(askStatus(a)).toBe("open")
+      expect(JSON.parse(readFileSync(join(outDir, "stdin.json"), "utf8")).params).toEqual(values)
+    }
+    expect(runs()).toBe(before + 2)
+    // With nothing to do, a pass leaves the menu as it is (no edit, so no wake-up loop).
+    const [idle] = await menus()
+    await ok(["listen", "--once"])
+    const [still] = await menus()
+    expect(still!.ask!.nonce).toBe(idle!.ask!.nonce)
+    expect(still!.version).toBe(idle!.version)
+  })
+
+  it("keeps listening: a tap on the phone runs while it waits", async () => {
+    writeActions({ "synthetic-live": { run: [script, outDir, "0"], reply: "last-line" } })
+    const before = runs()
+    const { io, out } = makeIo()
+    const ctx = await Context.create(io)
+    const stop = new AbortController()
+    const listening = listen(ctx, { signal: stop.signal, waitMs: 2000 }, (ref) =>
+      resolveChannel(ctx, ref),
+    )
+    const asking = jot([
+      "ask",
+      "-c",
+      inbox,
+      "--action",
+      "synthetic-live",
+      "--on",
+      "synthetic-mbp",
+      "--json",
+      "Synthetic: live?",
+    ])
+    const q = await question(trusted, "Synthetic: live?")
+    expect(await trusted.nb.answer(q.id, "ok", {}, trusted.signer)).toBe("sent")
+    const r = await asking
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.out)).toMatchObject({ status: "done", by: "synthetic-mbp" })
+    stop.abort()
+    await listening
+    ctx.nb.keys.clear()
+    expect(runs()).toBe(before + 1)
+    expect(out.join("\n")).toMatch(/synthetic-live {2}✓ exit 0/)
+  })
+
+  it("prints a launchd agent that holds no keys", async () => {
+    const r = await jot(["listen", "--launchd"])
+    expect(r.code).toBe(0)
+    expect(r.out).toMatch(/<key>KeepAlive<\/key>\s*<true\/>/)
+    expect(r.out).toMatch(/listen<\/string>/)
+    expect(r.out).not.toContain("JOT_OPEN_KEY")
+    expect(r.out).not.toContain(keyFile)
+    expect(r.err).toContain("launchctl bootstrap")
   })
 })

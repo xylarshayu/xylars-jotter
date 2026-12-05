@@ -7,6 +7,7 @@ import { ApiError, AskError, LockedError } from "@jot/core"
 import { CryptoError } from "@jot/crypto"
 import * as asks from "./asks.ts"
 import * as cmd from "./commands.ts"
+import * as listener from "./listen.ts"
 import { CliError, CliExit, Context, type Io, loadConfig, writePrivate } from "./context.ts"
 import { migrate } from "./migrate.ts"
 import { writeTree } from "./tree.ts"
@@ -260,6 +261,36 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .command("rm <name>")
     .description("stop accepting a device's answers (by name or fingerprint)")
     .action(async (name: string) => asks.trustRemove({ io, cfg: loadConfig(io) }, name))
+
+  program
+    .command("listen")
+    .description(
+      "run this laptop's actions when a trusted device answers an action ask for it (ADR-0023). " +
+        "Actions are listed in actions.json next to config.json: " +
+        '{"actions": {"<name>": {"run": ["/abs/program", "fixed arg"], "params": {"<id>": ' +
+        '{"choice": [...]} | {"text": <max>} | {"flag": true}}, "maxAge": "1h", "timeout": "2m", ' +
+        '"reply": "none" | "last-line" | "all", "menu": true}}}. Runs without a shell; params ' +
+        "arrive as JSON on stdin and as JOT_PARAM_<ID>. Buttons asked with --skip run nothing",
+    )
+    .option("--once", "handle what is waiting, then exit")
+    .option("--launchd", "print a launchd agent that keeps it running, and exit")
+    .action(async (o: listener.ListenOpts & { launchd?: boolean }) => {
+      if (o.launchd) {
+        const local = { io, cfg: loadConfig(io) }
+        listener.loadActions(local)
+        io.out(listener.launchdPlist(local, process.execPath, resolve(process.argv[1] ?? "jot")))
+        io.err(
+          "Save it as ~/Library/LaunchAgents/jot.listen.plist, then:\n" +
+            "  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jot.listen.plist\n" +
+            "  tail -f ~/Library/Logs/jot-listen.log\n" +
+            "It reads the server, open key file and Access token from ~/.config/jot/env " +
+            "(as jot.mirror does); the plist holds no keys.",
+        )
+        return
+      }
+      const ctx = await open()
+      await listener.listen(ctx, o, (ref) => cmd.resolveChannel(ctx, ref))
+    })
 
   program
     .command("import <file>")
