@@ -282,6 +282,18 @@ an older deployment). On iPhone, install the app first (Share → Add to Home Sc
 there. The notification only says that a question is waiting; tapping it opens the question.
 `jot ask` sends it; `--no-notify` doesn't.
 
+A question can ask for a secret, such as a PIN or a one-time code, that must not sit in an open
+note ([ADR-0025](docs/adr/0025-secret-fields.md)). The phone encrypts it to this laptop's own key
+(made by `jot trust add`; laptops trusted earlier need one more `jot trust add`):
+
+```sh
+f=$(jot ask "PIN for the synthetic job?" --secret pin:PIN --json | jq -r .values.pin.secretFile)
+some-command < "$f"; rm -f "$f"     # a file only you can read, deleted after 5 minutes anyway
+```
+
+`--otp code` asks for a one-time code. In `actions.json`, a param `{"secret": 64}` reaches the
+program in its stdin JSON only, never in `JOT_PARAM_*`, and is masked in its reply.
+
 ## Moving from another instance
 
 `jot migrate` copies a whole account to a fresh one, as ciphertext. That covers every channel,

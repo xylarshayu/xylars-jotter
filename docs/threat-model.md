@@ -28,6 +28,7 @@ What each party can and cannot learn or do. Crypto details: [ADR-0001](adr/0001-
 | Pairings (5 minutes at most)                               | a one-time public key, then the open key sealed to it (age)        |
 | Pairings and paired devices (ADR-0019)                     | browser family, OS, city, times; SHA-256 of secrets and tokens     |
 | Push subscriptions (ADR-0024), if notifications are on     | the push service URL per browser, its device, last push time       |
+| Secret-field uploads (ADR-0025), 5 minutes at most         | age ciphertext to one laptop's own key, padded; deleted when taken |
 
 The Worker never holds a decryption key and logs no request bodies or URLs (observability is
 off).
@@ -124,6 +125,12 @@ laptop pinned by scanning its own QR code, for this exact question, before it ex
   Apple, Mozilla, Microsoft) learns when a question was asked for that browser, nothing more. The
   notification never shows the question. Anyone with a session can make the phone buzz, at most
   every 10 seconds, with that fixed text. The Worker pushes only to the push services' hosts.
+- Secret fields ([ADR-0025](adr/0025-secret-fields.md)) are encrypted on the phone to the
+  receiving laptop's own key, pinned by the same QR scan, never to the open key. The note holds
+  only a reference. Agents with the open key learn that a secret was sent, not what it was; one
+  with a session can take the upload first, which only makes the laptop refuse the answer. The
+  laptop hands the value to an action on stdin, or to a waiting agent as a 600 file deleted
+  after 5 minutes.
 
 ### A stolen phone
 
