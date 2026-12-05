@@ -219,6 +219,7 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .option("--expires <duration>", "how long it can be answered, e.g. 30m, 6h, 7d", "1h")
     .option("--timeout <duration>", "stop waiting after this; the question stays open")
     .option("--no-wait", "print the note id and return")
+    .option("--no-notify", "don't send a push notification to subscribed browsers")
     .option("--json", "JSON output")
     .action(async (words: string[], o: asks.AskOpts) => {
       if (o.spec === "-" && !words.length)

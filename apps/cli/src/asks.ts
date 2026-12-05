@@ -301,6 +301,8 @@ export interface AskOpts {
   expires?: string
   timeout?: string
   wait?: boolean
+  /** false with --no-notify: don't wake the owner's subscribed browsers (ADR-0024). */
+  notify?: boolean
   json?: boolean
 }
 
@@ -381,6 +383,18 @@ export async function buildAsk(
   return { buttons, fields }
 }
 
+/**
+ * Wakes the owner's subscribed browsers with an empty push (ADR-0024). Best effort: a question
+ * that was posted stays posted when push isn't set up or the push service is down.
+ */
+async function notify(ctx: Context, ttlMs: number): Promise<void> {
+  try {
+    await ctx.nb.api.pushNotify({ ttl: Math.min(7 * 86_400, Math.ceil(ttlMs / 1000)) })
+  } catch {
+    /* not configured, or unreachable: the card is there when the app next opens */
+  }
+}
+
 export async function ask(
   ctx: Context,
   text: string,
@@ -413,6 +427,7 @@ export async function ask(
   if (opts.action && opts.on) req.action = { name: opts.action, host: opts.on }
   const note = await ctx.nb.ask(ch.id, text, req)
   if (await ctx.nb.pendingCount()) throw new CliError("the server did not accept the question")
+  if (opts.notify !== false) await notify(ctx, ttlMs)
   if (!wait) {
     ctx.io.out(opts.json ? JSON.stringify({ id: note.id, status: "open" }) : note.id)
     return

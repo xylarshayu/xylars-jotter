@@ -75,6 +75,8 @@ It does, skipping anything already done:
 4. Sets the four Access secrets the Worker checks requests against. On the first run you don't
    have them yet. In a terminal it prints step 4 and asks for them. Without a terminal it stops
    with exit code 2. Until they are set, the API answers `auth_not_configured`: it fails closed.
+5. Generates the web push key (`VAPID_KEY`) if it isn't set, and stores it as a Worker secret
+   without printing it. It is used only to sign notifications that a question is waiting.
 
 ## 4. Cloudflare Access (dashboard)
 
@@ -273,6 +275,12 @@ jot ask "Re-authorize?" --action example-approve --on <host> -b Approve --skip I
 jot listen --launchd > ~/Library/LaunchAgents/jot.listen.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jot.listen.plist
 ```
+
+To be told when a question is waiting, turn on **Settings → Notifications** on the phone
+([ADR-0024](docs/adr/0024-web-push.md)). `pnpm provision` sets up the push key (re-run it on
+an older deployment). On iPhone, install the app first (Share → Add to Home Screen) and turn it on
+there. The notification only says that a question is waiting; tapping it opens the question.
+`jot ask` sends it; `--no-notify` doesn't.
 
 ## Moving from another instance
 
