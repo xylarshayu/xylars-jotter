@@ -12,6 +12,8 @@ export interface Env {
   /** Client ID of the Access service token used by the CLI. */
   SERVICE_TOKEN_CLIENT_ID?: string
   OWNER_USER_ID?: string
+  /** Web push signing key (ADR-0024): base64url of a P-256 private JWK. Unset turns push off. */
+  VAPID_KEY?: string
 }
 
 /** The paired device a request came from; null when it came through Access (ADR-0019). */

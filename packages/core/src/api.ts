@@ -269,4 +269,41 @@ export class Api {
   unfurl(url: string) {
     return this.#json(Unfurl, `/api/unfurl?url=${encodeURIComponent(url)}`)
   }
+
+  /* Web push (ADR-0024). Pushes are empty: they say only that a question is waiting. */
+
+  /** The Worker's VAPID public key (base64url), or null when push isn't set up. */
+  async pushKey(): Promise<string | null> {
+    return (await this.#json(z.object({ key: z.string().nullable() }), "/api/push")).key
+  }
+
+  /** Registers this browser's push endpoint (re-sending it is harmless). */
+  pushSubscribe(endpoint: string) {
+    return this.#json(ok, "/api/push/subscriptions", {
+      method: "PUT",
+      body: JSON.stringify({ endpoint }),
+    })
+  }
+
+  pushUnsubscribe(endpoint: string) {
+    return this.#json(ok, "/api/push/subscriptions", {
+      method: "DELETE",
+      body: JSON.stringify({ endpoint }),
+    })
+  }
+
+  /** Wakes the owner's subscribed browsers; `ttl` is how long a push may wait, in seconds. */
+  pushNotify(opts: { ttl?: number } = {}) {
+    return this.#json(PushResult, "/api/push/notify", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    })
+  }
 }
+
+const PushResult = z.object({
+  sent: z.number(),
+  failed: z.number(),
+  gone: z.number(),
+  skipped: z.number(),
+})

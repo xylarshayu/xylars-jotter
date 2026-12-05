@@ -25,8 +25,9 @@ import {
 const HELP = `pnpm provision [options]
 
 Creates the D1 database and R2 bucket if missing, writes apps/worker/${DEPLOY_CONFIG}
-(gitignored), builds the web app, applies migrations, deploys, sets the Access secrets and checks
-that Access guards the API but not /device-api. Every step is skipped when already done.
+(gitignored), builds the web app, applies migrations, deploys, sets the Access secrets and a web
+push key, and checks that Access guards the API but not /device-api. Every step is skipped when
+already done.
 
   --host <name>              hostname to serve on, e.g. notes.example.com (a zone on your account)
   --team-domain <url>        https://<team>.cloudflareaccess.com         (or JOT_ACCESS_TEAM_DOMAIN)
@@ -206,6 +207,14 @@ async function main() {
     }
   }
 
+  // Generated here and sent straight to Cloudflare: it is never printed or written to disk.
+  step("Web push key")
+  if (present.has("VAPID_KEY")) done("set")
+  else {
+    wrangler(["secret", "put", "VAPID_KEY", ...c], { capture: true, input: await vapidKey() })
+    done("VAPID_KEY generated and set (phones can turn on notifications in Settings)")
+  }
+
   if (!args["no-verify"]) await verify(host)
 
   say(`
@@ -214,6 +223,15 @@ Done. Next (DEPLOY.md, "After provisioning"):
   - CLI config ~/.config/jot/config.json: { "server": "https://${host}", "openKeyFile": "~/.config/jot/open-key.txt" }
   - CLI credentials: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET in your environment
   - phone: open https://${host}, sign in, paste the key, install the app`)
+}
+
+/** A P-256 private key as base64url JSON: the Worker signs web pushes with it (ADR-0024). */
+async function vapidKey() {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+  ])
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey)
+  return Buffer.from(JSON.stringify(jwk)).toString("base64url")
 }
 
 /**

@@ -77,14 +77,21 @@ describe("provision", () => {
     assert.deepEqual(first.state.buckets, ["jot-files"])
     assert.equal(first.state.migrated, 1)
     assert.equal(first.state.deployed, 1)
-    assert.deepEqual(first.state.secrets, {
+    const { VAPID_KEY, ...access } = first.state.secrets
+    assert.deepEqual(access, {
       ACCESS_TEAM_DOMAIN: SETTINGS.JOT_ACCESS_TEAM_DOMAIN,
       ACCESS_AUD: SETTINGS.JOT_ACCESS_AUD,
       OWNER_EMAIL: SETTINGS.JOT_OWNER_EMAIL,
       SERVICE_TOKEN_CLIENT_ID: SETTINGS.JOT_SERVICE_TOKEN_CLIENT_ID,
     })
+    // A generated web push key: a P-256 private key as base64url JSON (ADR-0024).
+    const jwk = JSON.parse(Buffer.from(VAPID_KEY, "base64url").toString())
+    assert.equal(jwk.kty, "EC")
+    assert.equal(jwk.crv, "P-256")
+    assert.match(jwk.d, /^[\w-]{43}$/)
     // Secret values never reach the output.
-    for (const v of Object.values(SETTINGS)) assert.ok(!first.out.includes(v), v)
+    for (const v of [...Object.values(SETTINGS), VAPID_KEY, jwk.d])
+      assert.ok(!first.out.includes(v), v)
     const cfg = JSON.parse(readFileSync(join(dir, "wrangler.deploy.json"), "utf8"))
     assert.equal(cfg.d1_databases[0].database_id, "11111111-2222-3333-4444-555555555555")
     assert.deepEqual(cfg.routes, [{ pattern: "notes.example.com", custom_domain: true }])

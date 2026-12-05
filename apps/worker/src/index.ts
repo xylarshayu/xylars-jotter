@@ -2,6 +2,7 @@ import { Hono, type MiddlewareHandler } from "hono"
 import { accessOnly, api, onError } from "./api.ts"
 import { accessAuth } from "./auth.ts"
 import type { AppEnv } from "./env.ts"
+import { push } from "./push.ts"
 import { deviceAuth, publicPairing, sessionRoutes } from "./sessions.ts"
 
 const headers: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -23,6 +24,7 @@ for (const base of ["/api", "/device-api"]) {
   if (base === "/api") app.route(base, accessOnly)
   app.route(base, api)
   app.route(base, sessionRoutes)
+  app.route(base, push)
   app.all(`${base}/*`, (c) => c.json({ error: "not_found" }, 404))
 }
 app.onError(onError)

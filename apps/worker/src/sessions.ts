@@ -99,7 +99,7 @@ function idParam(c: C, what: "pairing" | "device"): string {
 }
 
 /** Temporary sessions read and write notes, but can't add or remove other devices. */
-function notTemporary(c: C) {
+export function notTemporary(c: C) {
   if (c.get("device")?.temporary) throw new HttpError(403, "temporary_device")
 }
 
@@ -367,5 +367,9 @@ sessionRoutes.delete("/devices/:id", async (c) => {
     .bind(Date.now(), c.get("userId"), id)
     .run()
   if (!r.meta.changes) throw new HttpError(404, "device_not_found")
+  // A signed-out browser stops getting the owner's notifications (ADR-0024).
+  await c.env.DB.prepare("DELETE FROM push_subscriptions WHERE user_id = ? AND device_id = ?")
+    .bind(c.get("userId"), id)
+    .run()
   return c.json({ ok: true })
 })
