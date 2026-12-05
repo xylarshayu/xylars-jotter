@@ -594,6 +594,16 @@ test("a secret field: masked, sent only to the laptop's pinned key, never stored
   const early = await mbp.nb.ask(mbp.inbox.id, "Synthetic: PIN for another laptop?", {
     kind: "ask",
     from: "synthetic-other",
+    fields: [{ type: "secret", id: "pin", label: "PIN", required: true }],
+    buttons: [
+      { id: "submit", label: "Submit", style: "primary" },
+      { id: "decline", label: "Decline", skip: true },
+    ],
+  })
+  // Asked before this device trusts synthetic-mbp: the card must catch up without a reload.
+  const before = await mbp.nb.ask(mbp.inbox.id, "Synthetic: asked before trust", {
+    kind: "ask",
+    from: "synthetic-mbp",
     fields: [{ type: "secret", id: "pin", label: "PIN" }],
     buttons: [{ id: "submit", label: "Submit", style: "primary" }],
   })
@@ -604,6 +614,10 @@ test("a secret field: masked, sent only to the laptop's pinned key, never stored
   )
   await earlyCard.getByLabel("PIN").fill(PIN)
   await expect(earlyCard.getByRole("button", { name: "Submit" })).toBeDisabled()
+  const beforeCard = page.locator(`[data-note="${before.id}"]`)
+  await expect(beforeCard.getByTestId("secret-note")).toContainText(
+    "This device has no key for synthetic-mbp",
+  )
 
   // `jot trust add`: the request carries the laptop's key, MACed with the code's one-time key.
   const macKey = randomBytes(32)
@@ -615,12 +629,22 @@ test("a secret field: masked, sent only to the laptop's pinned key, never stored
   })
   const claim = await laptopKeyClaim(macKey, req.id, req.ask!, laptopKey.recipient)
   await mbp.nb.updateAsk(req.id, (a) => ({ ...a, laptop: claim }))
-  await page.goto(`/#/trust/${req.id}.${toBase64Url(macKey)}`)
-  await page.getByRole("button", { name: "Trust synthetic-mbp" }).click()
-  await expect(page.getByText("Waiting for synthetic-mbp to confirm")).toBeVisible()
+  // Trusted in another window, as when the camera app opens the code in a new tab.
+  const tab = await context.newPage()
+  await tab.goto(`/#/trust/${req.id}.${toBase64Url(macKey)}`)
+  await tab.getByRole("button", { name: "Trust synthetic-mbp" }).click()
+  await expect(tab.getByText("Waiting for synthetic-mbp to confirm")).toBeVisible()
   await expect.poll(async () => !!(await mbp.view(req.id)).ask.answer).toBe(true)
   await mbp.result(req.id, "done", "trusted")
-  await page.getByRole("button", { name: "Done" }).click()
+  await tab.close()
+  await expect(beforeCard.getByTestId("secret-note")).toContainText(
+    "Encrypted to synthetic-mbp only",
+  )
+
+  // Decline needs no key: it sends no secret, and the required field may stay empty.
+  await earlyCard.getByRole("button", { name: "Decline" }).click()
+  await expect.poll(async () => (await mbp.view(early.id)).ask.answer?.button).toBe("decline")
+  expect((await mbp.view(early.id)).ask.answer!.values.pin).toBe("")
 
   const q = await mbp.nb.ask(mbp.inbox.id, "Synthetic: PIN please", {
     kind: "ask",

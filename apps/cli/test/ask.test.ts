@@ -348,6 +348,29 @@ describe("jot ask: push (ADR-0024)", () => {
 })
 
 describe("jot trust", () => {
+  it("says so when an out-of-date app answers without the laptop key", async () => {
+    const p = await phone("Synthetic old tablet")
+    const err: string[] = []
+    const { io, out } = makeIo()
+    io.err = (s) => err.push(s)
+    const adding = run(["trust", "add", "-c", inbox, "--name", "old", "--json"], io)
+    const deadline = Date.now() + 30_000
+    let link: string | undefined
+    while (!(link = err.find((l) => l.includes("/#/trust/")))) {
+      if (Date.now() > deadline) throw new Error("no trust link")
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    const [noteId, mac] = link.split("/#/trust/")[1]!.split(".") as [string, string]
+    await question(p, "synthetic-mbp")
+    // An app from before ADR-0025 drops the `laptop` member it doesn't know when it answers.
+    await p.nb.updateAsk(noteId, ({ laptop: _l, ...a }) => a)
+    await p.nb.answer(noteId, "trust", {}, p.signer, { macKey: fromBase64Url(mac) })
+    expect(await adding).toBe(0)
+    expect(JSON.parse(out.join(""))).toMatchObject({ name: "old", laptopKey: false })
+    expect(err.join("\n")).toContain("out of date")
+    await ok(["trust", "rm", "old"])
+  })
+
   it("pins a device that scans the code, and removes it again", async () => {
     const p = await phone("Synthetic tablet")
     const err: string[] = []
@@ -374,6 +397,7 @@ describe("jot trust", () => {
       name: "tablet",
       fingerprint: p.fingerprint,
       device: "Synthetic tablet",
+      laptopKey: true,
     })
     expect(statSync(trustFile).mode & 0o777).toBe(0o600)
     // The laptop's own key came with the request, vouched for by the code's MAC key: the phone
@@ -480,6 +504,33 @@ describe("jot ask: secret fields (ADR-0025)", () => {
     expect(exported).toContain("Synthetic: PIN please")
     expect(exported).toContain("PIN: (secret, sent to synthetic-mbp)")
     expect(exported).not.toContain(PIN)
+  })
+
+  it("offers Decline by default, which sends nothing and leaves required fields empty", async () => {
+    const asking = jot([
+      "ask",
+      "-c",
+      inbox,
+      "--secret",
+      "pin:PIN",
+      "--required",
+      "pin",
+      "--json",
+      "--timeout",
+      "40s",
+      "Synthetic: decline me",
+    ])
+    const q = await question(trusted, "Synthetic: decline me")
+    expect(q.ask!.buttons.map((b) => [b.id, b.skip ?? false])).toEqual([
+      ["submit", false],
+      ["decline", true],
+    ])
+    expect(await trusted.nb.answer(q.id, "decline", { pin: "" }, trusted.signer)).toBe("sent")
+    const r = await asking
+    expect(r.code).toBe(0)
+    const out = JSON.parse(r.out) as { button: string; values: { pin: unknown } }
+    expect(out.button).toBe("decline")
+    expect(out.values.pin).toBe("")
   })
 
   it("prints a path in plain output, and a reaper deletes the file", async () => {

@@ -474,7 +474,11 @@ export async function buildAsk(
   for (const label of opts.button ?? []) addButton({ label })
   for (const label of opts.danger ?? []) addButton({ label, style: "danger" })
   for (const label of opts.skip ?? []) addButton({ label, skip: true })
-  if (!buttons.length) addButton({ label: fields.length ? "Submit" : "OK", style: "primary" })
+  if (!buttons.length) {
+    addButton({ label: fields.length ? "Submit" : "OK", style: "primary" })
+    // A form always has a way out that sends nothing; required fields may stay empty.
+    if (fields.length) addButton({ label: "Decline", skip: true })
+  }
   if (opts.confirm) buttons[0]!.confirm = opts.confirm
   if (buttons.length > 6) throw new CliError("at most 6 buttons")
   return { buttons, fields }
@@ -651,9 +655,18 @@ export async function trustAdd(
           },
         ])
       await record(ctx, note.id, { status: "done", text: `trusted on ${host} as ${name}` })
+      // An app from before ADR-0025 answers without the laptop key (it drops what it doesn't
+      // know), so it pinned nothing: its buttons work here, its secret fields can't.
+      const laptopKey = a.laptop?.recipient === recipient
       if (opts.json)
-        ctx.io.out(JSON.stringify({ name, fingerprint: v.key.fingerprint, device: v.device }))
+        ctx.io.out(
+          JSON.stringify({ name, fingerprint: v.key.fingerprint, device: v.device, laptopKey }),
+        )
       else ctx.io.out(`✓ Trusted "${name}" · ${v.device} · ${v.key.fingerprint}`)
+      if (!laptopKey)
+        ctx.io.err(
+          `! That device's app is out of date: it didn't take ${host}'s key, so it can't send secret fields here. Reopen Jotter there, then run \`jot trust add\` again.`,
+        )
       return
     }
     await nextChange(ctx, a.expiresAt - Date.now() + 1000)
