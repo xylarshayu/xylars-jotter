@@ -2,7 +2,8 @@
 
 Status: accepted (2026-11-14). Amended by [ADR-0019](0019-device-sessions.md): pairing now
 starts without signing in, and the approval also signs the new device in. The endpoints below are
-the original ones.
+the original ones. Amended by [ADR-0027](0027-scoped-devices.md): the approver can limit a new
+device to one open channel, sending it that channel's key instead of the open key.
 
 ## Context
 

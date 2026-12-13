@@ -4,12 +4,14 @@
  * - locked-channel plaintext lives in memory only and is dropped on lock;
  * - IndexedDB gets ciphertext, the open key, open-channel plaintext and a paired device's session
  *   token; a temporary device (ADR-0016) writes nothing there and keeps it all in memory;
+ * - a device paired to some channels only (ADR-0027) holds their keys and never the open key;
  * - errors shown to the user never include note content.
  */
 import {
   Api,
   ApiError,
   approvePairing,
+  approveScopedPairing,
   AskError,
   checkPairing,
   isOpenChannel,
@@ -91,6 +93,10 @@ export function hashFor(r: Route): string {
   return r.channel === ALL ? "#/" : `#/c/${r.channel}`
 }
 
+function sameSet(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x) => b.includes(x))
+}
+
 export function describe(e: unknown): string {
   if (e instanceof LockedError) return "That channel is locked."
   if (e instanceof AskError) return `${e.message[0]!.toUpperCase()}${e.message.slice(1)}.`
@@ -105,6 +111,8 @@ export function describe(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 0) return "Can't reach the server."
     if (e.code === "temporary_device") return "A temporary device can't do that."
+    if (e.code === "scoped_device")
+      return "This device reaches only some channels; it can't do that."
     if (e.status === 401 || e.status === 403) return "Your session expired. Sign in again."
     const known: Record<string, string> = {
       version_conflict: "That note changed on another device. Try again.",
@@ -113,6 +121,7 @@ export function describe(e: unknown): string {
       attachment_too_large: `That file is too large (${MAX_FILE_MB} MB max).`,
       pairing_not_found: "That pairing expired. Start again on the new device.",
       pairing_used: "That device is already signed in.",
+      scope_not_open: "Only open channels can be given to a device.",
       too_many_pairings: "Too many pairings in progress. Try again in a few minutes.",
     }
     return known[e.code] ?? `The server refused that (${e.code}).`
@@ -183,6 +192,8 @@ class App {
   openRecipient = $state("")
   /** Memory only: nothing in IndexedDB, forgotten on close or idle (ADR-0016). */
   temporary = $state(false)
+  /** Paired to some channels only: it holds their keys, never the open key (ADR-0027). */
+  scoped = $state(false)
   /** This device's answer-signing key fingerprint, once it has one (ADR-0022). */
   signingKey = $state<string | null>(null)
   /** Laptop keys pinned when this device was trusted on them: host → recipient (ADR-0025). */
@@ -306,12 +317,14 @@ class App {
       this.nb.keys.onChange(() => this.#keysChanged())
       await this.nb.restorePending()
       const key = await this.#db.get<string>("kv", "openKey")
-      if (!key) {
+      const channelKeys = key ? undefined : await this.#db.get<string[]>("kv", "channelKeys")
+      if (key) await this.nb.keys.setOpenKey(key)
+      else if (channelKeys?.length) await this.nb.keys.setChannelKeys(channelKeys)
+      else {
         this.phase = "setup"
         void this.#probeAccess()
         return
       }
-      await this.nb.keys.setOpenKey(key)
       this.nb.importPlainCache(plain)
       await this.#loadLaptops()
     } catch {
@@ -341,6 +354,7 @@ class App {
 
   async #ready(): Promise<void> {
     this.openRecipient = this.nb.keys.openRecipient ?? ""
+    this.scoped = this.nb.keys.scoped
     // Channels first: the composer needs a target the moment it appears.
     this.channels = await this.nb.channelViews()
     this.phase = "ready"
@@ -348,7 +362,7 @@ class App {
     this.#background()
     void this.sync().then(() => this.#warm())
     void this.#takeShare()
-    if (!this.temporary) void resyncPush(this.nb.api).catch(() => {})
+    if (!this.temporary && !this.scoped) void resyncPush(this.nb.api).catch(() => {})
     if (location.hash === "#/asks") void this.openAsks()
   }
 
@@ -397,7 +411,7 @@ class App {
       })
       // Restored from the back/forward cache after a forget: start over.
       addEventListener("pageshow", (e) => {
-        if (e.persisted && !this.nb.keys.hasOpenKey) location.replace("/")
+        if (e.persisted && !this.nb.keys.hasKeys) location.replace("/")
       })
     }
   }
@@ -429,8 +443,21 @@ class App {
       return "That isn't an open key. It starts with AGE-SECRET-KEY-PQ-1."
     }
     if (!isHybridIdentity(key)) return "That isn't an open key. It starts with AGE-SECRET-KEY-PQ-1."
+    return this.#setUp(() => this.nb.keys.setOpenKey(key), ["openKey", key], opts)
+  }
+
+  /** Sets up a device paired to some channels only (ADR-0027), with those channels' keys. */
+  #useChannelKeys(keys: string[], opts: { temporary?: boolean }): Promise<string | null> {
+    return this.#setUp(() => this.nb.keys.setChannelKeys(keys), ["channelKeys", keys], opts)
+  }
+
+  async #setUp(
+    setKeys: () => Promise<void>,
+    stored: [string, unknown],
+    opts: { temporary?: boolean },
+  ): Promise<string | null> {
     if (opts.temporary && !this.temporary) await this.#becomeTemporary()
-    await this.nb.keys.setOpenKey(key)
+    await setKeys()
     try {
       await this.nb.sync({ onProgress: (p) => (this.setupProgress = p) })
     } catch (e) {
@@ -448,6 +475,9 @@ class App {
         this.nb.keys.clear()
         return "This key doesn't open your notes."
       }
+    } else if (this.nb.keys.scoped) {
+      this.nb.keys.clear()
+      return "The channel this device was given is gone. Pair it again."
     } else {
       // A key made with `jot keygen` on an empty account: start with an Inbox.
       try {
@@ -458,7 +488,7 @@ class App {
       }
     }
     if (!this.temporary) {
-      const kv: [string, unknown][] = [["openKey", key]]
+      const kv: [string, unknown][] = [stored]
       if (this.#session) kv.push(["session", this.#session])
       await this.#db.write([{ store: "kv", kv }])
     }
@@ -508,10 +538,16 @@ class App {
     }
     if (!paired) return null
     const session = { token: paired.token, deviceId: paired.device.id }
+    // The approving phone may make this a temporary device (ADR-0027), never the reverse.
+    const temporary = req.temporary || paired.device.temporary
     if (this.phase === "ready") {
-      if (paired.key !== this.nb.keys.openIdentity?.trim()) {
+      const keys = this.nb.keys
+      const same = paired.key
+        ? paired.key === keys.openIdentity?.trim()
+        : !keys.hasOpenKey && sameSet(paired.channelKeys, keys.channelKeys)
+      if (!same || (temporary && !this.temporary)) {
         this.#revoke(session)
-        return "That device has a different open key. Forget this device and set it up again."
+        return "That pairing doesn't match this device. Forget this device and set it up again."
       }
       this.#session = session
       if (!this.temporary) await this.#db.write([{ store: "kv", kv: [["session", session]] }])
@@ -521,7 +557,9 @@ class App {
       return ""
     }
     this.#session = session
-    const err = await this.useKey(paired.key, { temporary: req.temporary })
+    const err = paired.key
+      ? await this.useKey(paired.key, { temporary })
+      : await this.#useChannelKeys(paired.channelKeys, { temporary })
     if (err) {
       this.#revoke(session)
       this.#session = null
@@ -543,12 +581,23 @@ class App {
     }
   }
 
-  /** Signed-in device: signs the new device in and seals the open key to its one-time key. */
-  async pairApprove(offer: PairingOffer): Promise<string | null> {
+  /**
+   * Signed-in device: signs the new device in. With `scope`, it seals only those open channels'
+   * keys and the server limits the device to them (ADR-0027); otherwise it seals the open key.
+   */
+  async pairApprove(
+    offer: PairingOffer,
+    opts: { scope?: string[]; temporary?: boolean } = {},
+  ): Promise<string | null> {
     const key = this.nb.keys.openIdentity
     if (!key) return "This device has no open key."
     try {
-      await approvePairing(this.nb.api, offer, key)
+      if (opts.scope?.length) {
+        const channels = await this.nb.channelKeys(opts.scope)
+        await approveScopedPairing(this.nb.api, offer, channels, { temporary: opts.temporary })
+      } else {
+        await approvePairing(this.nb.api, offer, key, { temporary: opts.temporary })
+      }
       return null
     } catch (e) {
       return describe(e)
@@ -1182,6 +1231,33 @@ class App {
       return true
     } catch (e) {
       this.toast(describe(e), "error")
+      return false
+    }
+  }
+
+  /**
+   * Gives an open channel a new key (ADR-0028). It comes back as a new channel with the same
+   * name; this device keeps it hidden or picked for writing if the old one was.
+   */
+  async rotateChannel(id: string): Promise<boolean> {
+    try {
+      const next = await this.nb.rotateChannel(id)
+      const hidden = this.settings.hiddenChannels
+      if (hidden.includes(id))
+        this.updateSettings({ hiddenChannels: [...hidden.filter((h) => h !== id), next.id] })
+      if (this.composeTo === id) this.#remember(next.id)
+      await this.refresh()
+      this.go({ view: "feed", channel: next.id })
+      this.toast("New key. Devices paired to this channel are signed out: pair them again.")
+      return true
+    } catch (e) {
+      await this.refresh()
+      this.toast(
+        e instanceof Error && e.message === "rotation_incomplete"
+          ? "Not every note could move. The old channel is still there; try again."
+          : describe(e),
+        "error",
+      )
       return false
     }
   }

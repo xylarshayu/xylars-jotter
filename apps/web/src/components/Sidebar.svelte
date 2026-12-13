@@ -88,7 +88,9 @@
       {/each}
     {/if}
 
-    {#if creating}
+    {#if app.scoped}
+      <!-- A device paired to some channels only can't make channels (ADR-0027). -->
+    {:else if creating}
       <NewChannel onclose={() => (creating = false)} />
     {:else}
       <button class="item add" onclick={() => (creating = true)}>

@@ -97,6 +97,32 @@ describe("fail closed", () => {
     await keys.setOpenKey(open.identity)
     expect(await keys.identityFor(row)).toBeUndefined()
   })
+
+  it("a scoped device's channel key opens only its own open channel (ADR-0027)", async () => {
+    const open = await generateKeyPair()
+    const row = async () => {
+      const { request, identity } = await newChannel({
+        name: "x",
+        lock: "open",
+        openRecipient: open.recipient,
+      })
+      const r = { ...request, createdAt: 1, updatedAt: 1, deletedAt: null, seq: 1 }
+      return { row: ChannelRow.parse(r), identity }
+    }
+    const desk = await row()
+    const other = await row()
+    const keys = new KeyRing()
+    expect(keys.hasKeys).toBe(false)
+    await keys.setChannelKeys([desk.identity])
+    expect(keys).toMatchObject({ scoped: true, hasKeys: true, hasOpenKey: false })
+    expect(await keys.identityFor(desk.row)).toBe(desk.identity)
+    expect(await keys.identityFor(other.row)).toBeUndefined()
+    // Marked locked by the server: not opened with a given key either.
+    expect(await keys.identityFor({ ...desk.row, lock: "locked" })).toBeUndefined()
+    keys.clear()
+    expect(keys.hasKeys).toBe(false)
+    expect(await keys.identityFor(desk.row)).toBeUndefined()
+  })
 })
 
 describe("links", () => {

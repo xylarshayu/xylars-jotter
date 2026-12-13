@@ -60,7 +60,9 @@ dies, `age -d -i identity.txt` recovers everything.
   the API; the CLI uses an Access service token. No custom password auth in v1. (Amended
   2026-11-14, [ADR-0019](adr/0019-device-sessions.md): the static app is public, and a browser
   paired by QR gets a Worker-issued device session, approved by an already signed-in device,
-  listed and revocable in the app.)
+  listed and revocable in the app. Amended 2026-12-13, [ADR-0027](adr/0027-scoped-devices.md):
+  the approver can limit that session to one open channel, and the device then gets only that
+  channel's key, never the open key.)
 - **`/unfurl`** endpoint fetches OpenGraph/Twitter-card metadata for a URL and returns it to the
   client, which encrypts and stores it with the note. SSRF guard: http(s) only, no private or
   link-local IPs, size and time limits, no stored log of URLs. Never unfurl in locked channels

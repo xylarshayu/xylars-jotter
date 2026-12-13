@@ -103,10 +103,24 @@ export function notTemporary(c: C) {
   if (c.get("device")?.temporary) throw new HttpError(403, "temporary_device")
 }
 
+/** A scoped device (ADR-0027) reaches its channels' notes and nothing about the account. */
+export function notScoped(c: C) {
+  if (c.get("device")?.scope) throw new HttpError(403, "scoped_device")
+}
+
+/** The stored scope column: a JSON array of channel ids, or null for every channel. */
+function scopeOf(v: string | null): string[] | null {
+  if (v === null) return null
+  const ids = JSON.parse(v) as unknown
+  // Fail closed: a column that isn't a list of ids reaches nothing rather than everything.
+  return Array.isArray(ids) && ids.every((x) => typeof x === "string") ? ids : []
+}
+
 interface DeviceDb {
   id: string
   user_id: string
   temporary: number
+  scope: string | null
   agent: string
   place: string
   created_at: number
@@ -118,6 +132,7 @@ interface DeviceDb {
 const deviceOut = (r: DeviceDb, currentId: string | undefined): DeviceRow => ({
   id: r.id,
   temporary: !!r.temporary,
+  scope: scopeOf(r.scope),
   agent: r.agent,
   place: r.place,
   createdAt: r.created_at,
@@ -139,7 +154,8 @@ export const deviceAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const m = TOKEN_RE.exec(c.req.header("authorization") ?? "")
   if (!m) return c.json({ error: "unauthenticated" }, 401)
   const row = await c.env.DB.prepare(
-    `SELECT id, user_id, temporary, agent, place, created_at, last_seen_at, expires_at, revoked_at
+    `SELECT id, user_id, temporary, scope, agent, place, created_at, last_seen_at, expires_at,
+            revoked_at
      FROM devices WHERE token_hash = ?`,
   )
     .bind(await sha256(m[1]!))
@@ -155,7 +171,7 @@ export const deviceAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
       .bind(now, slide(row, now), row.user_id, row.id)
       .run()
   c.set("userId", row.user_id)
-  c.set("device", { id: row.id, temporary: !!row.temporary })
+  c.set("device", { id: row.id, temporary: !!row.temporary, scope: scopeOf(row.scope) })
   return next()
 }
 
@@ -227,18 +243,19 @@ publicPairing.post("/pairings/:id/claim", async (c) => {
     key_ciphertext: ArrayBuffer
     user_id: string
     temporary: number
+    scope: string | null
     agent: string
     place: string
   }>([
     c.env.DB.prepare(
-      `INSERT INTO devices (user_id, id, token_hash, temporary, agent, place, created_at, last_seen_at, expires_at)
-       SELECT user_id, ?4, ?5, temporary, agent, place, ?3, ?3,
+      `INSERT INTO devices (user_id, id, token_hash, temporary, scope, agent, place, created_at, last_seen_at, expires_at)
+       SELECT user_id, ?4, ?5, temporary, scope, agent, place, ?3, ?3,
               ?3 + CASE WHEN temporary THEN ?6 ELSE ?7 END
        FROM pairings WHERE ${live} AND user_id IS NOT NULL`,
     ).bind(id, hash, now, deviceId, await sha256(token), TEMPORARY_IDLE_MS, DEVICE_IDLE_MS),
     c.env.DB.prepare(
       `DELETE FROM pairings WHERE ${live} AND user_id IS NOT NULL
-       RETURNING key_ciphertext, user_id, temporary, agent, place`,
+       RETURNING key_ciphertext, user_id, temporary, scope, agent, place`,
     ).bind(id, hash, now),
   ])
   const p = taken?.results[0]
@@ -247,6 +264,7 @@ publicPairing.post("/pairings/:id/claim", async (c) => {
     id: deviceId,
     user_id: p.user_id,
     temporary: p.temporary,
+    scope: p.scope,
     agent: p.agent,
     place: p.place,
     created_at: now,
@@ -280,6 +298,7 @@ export const sessionRoutes = new Hono<AppEnv>()
 const VISIBLE = "id = ?1 AND expires_at > ?2 AND (user_id IS NULL OR user_id = ?3)"
 
 sessionRoutes.get("/pairings/:id", async (c) => {
+  notScoped(c)
   const row = await c.env.DB.prepare(
     `SELECT id, recipient, temporary, agent, place, expires_at, user_id IS NOT NULL AS approved
      FROM pairings WHERE ${VISIBLE}`,
@@ -308,19 +327,35 @@ sessionRoutes.get("/pairings/:id", async (c) => {
 
 sessionRoutes.post("/pairings/:id/approve", async (c) => {
   notTemporary(c)
+  notScoped(c)
   const id = idParam(c, "pairing")
-  const bytes = b64decode((await parse(c, ApprovePairing)).key)
+  const req = await parse(c, ApprovePairing)
+  const bytes = b64decode(req.key)
   if (bytes.length > MAX_PAIRING_KEY_BYTES) throw new HttpError(413, "key_too_large")
   // Sealed to exactly one hybrid recipient: the new device's one-time key.
   const types = stanzaTypes(bytes)
   if (types?.length !== 1 || types[0] !== "mlkem768x25519")
     throw new HttpError(422, "key_not_pq_age")
+  const scope = req.scope ? [...new Set(req.scope)] : null
+  if (scope) {
+    // Only live open channels of this user: a locked channel's key never leaves the owner's
+    // devices, and the scope must not name channels the device would find empty.
+    const found = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM channels WHERE user_id = ? AND lock = 'open' AND deleted_at IS NULL
+       AND id IN (SELECT value FROM json_each(?))`,
+    )
+      .bind(c.get("userId"), JSON.stringify(scope))
+      .first<{ n: number }>()
+    if (found?.n !== scope.length) throw new HttpError(422, "scope_not_open")
+  }
   const now = Date.now()
+  // The approver may make the device temporary, never the reverse.
   const r = await c.env.DB.prepare(
-    `UPDATE pairings SET user_id = ?, key_ciphertext = ?
+    `UPDATE pairings SET user_id = ?, key_ciphertext = ?, scope = ?,
+       temporary = temporary OR ?
      WHERE id = ? AND user_id IS NULL AND expires_at > ?`,
   )
-    .bind(c.get("userId"), bytes, id, now)
+    .bind(c.get("userId"), bytes, scope && JSON.stringify(scope), req.temporary ? 1 : 0, id, now)
     .run()
   if (!r.meta.changes) {
     const seen = await c.env.DB.prepare(`SELECT 1 AS x FROM pairings WHERE ${VISIBLE}`)
@@ -332,6 +367,7 @@ sessionRoutes.post("/pairings/:id/approve", async (c) => {
 })
 
 sessionRoutes.post("/pairings/:id/reject", async (c) => {
+  notScoped(c)
   await c.env.DB.prepare(`DELETE FROM pairings WHERE ${VISIBLE}`)
     .bind(idParam(c, "pairing"), Date.now(), c.get("userId"))
     .run()
@@ -347,20 +383,27 @@ sessionRoutes.get("/devices", async (c) => {
   )
     .bind(uid, now - KEEP_ENDED_MS)
     .run()
+  // A scoped device sees only itself: the owner's other devices are none of its business.
+  const self = c.get("device")?.scope ? c.get("device")!.id : null
   const rows = await c.env.DB.prepare(
-    `SELECT id, user_id, temporary, agent, place, created_at, last_seen_at, expires_at, revoked_at
+    `SELECT id, user_id, temporary, scope, agent, place, created_at, last_seen_at, expires_at,
+            revoked_at
      FROM devices WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+       AND (? IS NULL OR id = ?)
      ORDER BY last_seen_at DESC`,
   )
-    .bind(uid, now)
+    .bind(uid, now, self, self)
     .all<DeviceDb>()
   return c.json(rows.results.map((r) => deviceOut(r, c.get("device")?.id)))
 })
 
-// Signs a device out. A temporary device may only sign itself out.
+// Signs a device out. A temporary or scoped device may only sign itself out.
 sessionRoutes.delete("/devices/:id", async (c) => {
   const id = idParam(c, "device")
-  if (id !== c.get("device")?.id) notTemporary(c)
+  if (id !== c.get("device")?.id) {
+    notTemporary(c)
+    notScoped(c)
+  }
   const r = await c.env.DB.prepare(
     "UPDATE devices SET revoked_at = ? WHERE user_id = ? AND id = ? AND revoked_at IS NULL",
   )

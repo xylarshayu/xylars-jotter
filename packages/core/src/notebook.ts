@@ -276,6 +276,21 @@ export class Notebook {
     return name
   }
 
+  /**
+   * Some open channels' own identities, for pairing a device to those channels only (ADR-0027).
+   * Throws unless each is a live open channel this device can read.
+   */
+  async channelKeys(ids: readonly string[]): Promise<{ id: string; identity: AgeIdentity }[]> {
+    const out: { id: string; identity: AgeIdentity }[] = []
+    for (const id of ids) {
+      const row = this.channel(id)
+      const identity = isOpenChannel(row) ? await this.keys.identityFor(row) : undefined
+      if (!identity) throw new LockedError("not an open channel")
+      out.push({ id, identity })
+    }
+    return out
+  }
+
   /** The channel name if it is sealed to the open key, else null. */
   async #openKeyName(row: ChannelRow): Promise<string | null> {
     const key = this.keys.openIdentity
@@ -397,6 +412,39 @@ export class Notebook {
     const row = await this.api.deleteChannel(id)
     this.replica.apply({ channels: [row], notes: [] })
     this.#changed()
+  }
+
+  /**
+   * Gives an open channel a new key (ADR-0028). Devices paired to it are signed out first. Then
+   * a new channel with the same name and a new identity gets every note, re-encrypted with its
+   * previews and attachments, its history dropped. Last, the old channel is deleted with the
+   * versions and attachments still stored under the old key. Needs the open key and the network.
+   * Returns the new channel.
+   */
+  async rotateChannel(id: string): Promise<ChannelRow> {
+    const row = this.channel(id)
+    if (!isOpenChannel(row) || row.deletedAt !== null)
+      throw new Error("only an open channel can be rotated")
+    if (!this.keys.hasOpenKey) throw new LockedError("rotating needs the open key")
+    const name = await this.channelName(row)
+    if (name === null) throw new LockedError()
+    // Nothing of this channel may still be on its way.
+    const before = await this.flush()
+    if (before.pending) throw new ApiError(0, "offline")
+    for (const d of await this.api.devices())
+      if (d.scope?.includes(id)) await this.api.revokeDevice(d.id)
+    await this.sync()
+    const next = await this.createChannel({ name, lock: "open" })
+    const notes = () =>
+      [...this.replica.notes.values()].filter((n) => n.channelId === id && n.deletedAt === null)
+    for (const n of notes()) await this.moveNote(n.id, next.id, { purgeHistory: true })
+    const r = await this.flush()
+    if (r.pending) throw new ApiError(0, "offline")
+    if (r.rejected.length || notes().length) throw new Error("rotation_incomplete")
+    const old = await this.api.deleteChannel(id, { purge: true })
+    this.replica.apply({ channels: [old], notes: [] })
+    this.#changed()
+    return next
   }
 
   async unlock(channelId: string, passphrase: string): Promise<void> {
@@ -649,7 +697,11 @@ export class Notebook {
    * locked channel purges history and preview so no older copy stays readable
    * with the open key.
    */
-  async moveNote(id: string, toChannelId: string): Promise<void> {
+  async moveNote(
+    id: string,
+    toChannelId: string,
+    opts: { purgeHistory?: boolean } = {},
+  ): Promise<void> {
     const row = this.#note(id)
     if (row.channelId === toChannelId) return
     const view = await this.noteView(row)
@@ -678,7 +730,7 @@ export class Notebook {
         ? await sealPreview(target.recipient, { v: 1, items: view.previews })
         : null,
     }
-    if (intoLocked) req.purgeHistory = true
+    if (intoLocked || opts.purgeHistory) req.purgeHistory = true
     this.#applyLocalUpdate(row, req, body)
     await this.#enqueue({ kind: "updateNote", id, req })
   }

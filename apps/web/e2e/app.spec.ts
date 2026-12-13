@@ -269,8 +269,15 @@ async function signedOutBrowser(browser: Browser) {
   return { ctx, page: await ctx.newPage() }
 }
 
-/** Starts pairing on `laptop`; approves it on `phone` (which has the key) after checking the code. */
-async function pairWith(phone: Page, laptop: Page, opts: { temporary: boolean }) {
+/**
+ * Starts pairing on `laptop`; approves it on `phone` (which has the key) after checking the code.
+ * With `reach`, the phone limits the laptop to that one channel (ADR-0027).
+ */
+async function pairWith(
+  phone: Page,
+  laptop: Page,
+  opts: { temporary: boolean; reach?: string; sees?: string },
+) {
   await laptop.goto("/")
   await expect(
     laptop.getByRole("button", { name: "Sign in to paste or create a key" }),
@@ -291,9 +298,20 @@ async function pairWith(phone: Page, laptop: Page, opts: { temporary: boolean })
   await expect(
     phone.getByText(opts.temporary ? /Temporary: forgets/ : "Stays signed in"),
   ).toBeVisible()
+  if (opts.reach) {
+    await phone.getByTestId("offer-reach").selectOption({ label: `Only ${opts.reach}` })
+    // Limited to one channel, it still stays signed in unless the phone says otherwise.
+    await expect(
+      phone.getByRole("checkbox", { name: "Keep nothing on that device" }),
+    ).not.toBeChecked()
+    await expect(phone.getByTestId("offer-kind")).toHaveText("Stays signed in")
+    await expect(phone.getByTestId("offer-scope-hint")).toContainText(opts.reach)
+  }
   await phone.getByRole("button", { name: "Codes match, approve" }).click()
   await expect(phone.getByText("Approved.")).toBeVisible()
-  await expect(feed(laptop).getByText("synthetic first note")).toBeVisible({ timeout: 10_000 })
+  await expect(feed(laptop).getByText(opts.sees ?? "synthetic first note")).toBeVisible({
+    timeout: 10_000,
+  })
   return link
 }
 
@@ -360,6 +378,83 @@ test("a paired device stays signed in until the phone signs it out; then it wipe
   await laptop.reload()
   await expect(laptop.getByText("signed out from another device")).toBeVisible({ timeout: 10_000 })
   expect(await storageDump(laptop)).not.toContain("synthetic first note")
+  await ctx.close()
+})
+
+test("pairs a device to one channel: it gets that channel only, never the open key", async ({
+  browser,
+  page,
+}) => {
+  await pasteKey(page)
+  await page.getByRole("button", { name: "New channel" }).click()
+  await page.getByRole("textbox", { name: "Channel name" }).fill("Synthetic desk")
+  await page.getByRole("button", { name: "Create", exact: true }).click()
+  await page.getByRole("link", { name: "Synthetic desk" }).click()
+  await composer(page).fill("synthetic desk note")
+  await composer(page).press("Enter")
+  await expect(feed(page).getByText("synthetic desk note")).toBeVisible()
+
+  const { ctx, page: laptop } = await signedOutBrowser(browser)
+  const seen: string[] = []
+  laptop.on("response", (r) => {
+    if (r.url().includes("/device-api/sync") && !r.url().includes("/wait"))
+      void r.text().then(
+        (t) => seen.push(t),
+        () => {},
+      )
+  })
+  await pairWith(page, laptop, {
+    temporary: false,
+    reach: "Synthetic desk",
+    sees: "synthetic desk note",
+  })
+
+  // Only that channel. It stays signed in, keeping that channel's key and never the open key.
+  await laptop.reload()
+  await expect(laptop.getByRole("link", { name: "Synthetic desk" }).first()).toBeVisible()
+  await expect(laptop.getByRole("link", { name: "Inbox" })).toHaveCount(0)
+  await expect(laptop.getByRole("button", { name: "New channel" })).toHaveCount(0)
+  await laptop.goto("/#/")
+  await expect(feed(laptop).getByText("synthetic desk note")).toBeVisible()
+  await expect(feed(laptop).getByText("synthetic first note")).toHaveCount(0)
+  const dump = await storageDump(laptop)
+  expect(dump).toContain("AGE-SECRET-KEY-PQ-1")
+  expect(dump).not.toContain(openKey)
+  expect(dump).not.toContain("synthetic first note")
+  await laptop.goto("/#/settings")
+  await expect(laptop.getByTestId("scoped-note")).toContainText("Synthetic desk")
+  await expect(laptop.getByTestId("temporary-note")).toHaveCount(0)
+  await expect(laptop.getByRole("link", { name: "Pair a device" })).toHaveCount(0)
+
+  // What crossed the network: one channel's rows and notes, no other channel's.
+  const ids = new Set<string>()
+  for (const body of seen) {
+    const p = JSON.parse(body) as { channels: { id: string }[]; notes: { channelId: string }[] }
+    for (const c of p.channels) ids.add(c.id)
+    for (const n of p.notes) ids.add(n.channelId)
+  }
+  expect(ids.size).toBe(1)
+
+  // The phone lists it with its reach.
+  const list = await deviceList(page)
+  await expect(list.getByTestId("device-scope")).toHaveText("Only Synthetic desk")
+
+  // Rotating the channel's key (ADR-0028) signs it out; the notes stay, under a new key.
+  const sidebar = page.getByRole("navigation", { name: "Channels" })
+  await page.goto("/#/")
+  await sidebar.getByRole("link", { name: /^Synthetic desk/ }).click()
+  await page.getByRole("button", { name: "Channel options" }).click()
+  await page.getByRole("button", { name: "Rotate key…" }).click()
+  await expect(page.getByTestId("rotate-hint")).toContainText("signed out")
+  await page.getByRole("button", { name: "Rotate key", exact: true }).click()
+  await expect(page.getByText(/^New key\./)).toBeVisible()
+  await expect(feed(page).getByText("synthetic desk note")).toBeVisible()
+  await expect(sidebar.getByRole("link", { name: /^Synthetic desk/ })).toHaveCount(1)
+  await deviceList(page)
+  await expect(page.getByText("No paired devices.")).toBeVisible()
+  await laptop.reload()
+  await expect(laptop.getByText("signed out from another device")).toBeVisible({ timeout: 10_000 })
+  expect(await storageDump(laptop)).not.toContain("AGE-SECRET-KEY-PQ-1")
   await ctx.close()
 })
 

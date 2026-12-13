@@ -56,6 +56,8 @@ secrets.put("/secrets/:id", async (c) => {
   return c.json({ ok: true })
 })
 
+// Laptops take secrets, a laptop paired to one channel too (ADR-0027). Each is sealed to the one
+// laptop's own key, and its id is only in the answer, in the channel the question was asked in.
 secrets.post("/secrets/:id/take", async (c) => {
   const id = secretId(c)
   await sweep(c).run()

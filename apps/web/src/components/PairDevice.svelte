@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte"
   import type { PairingOffer } from "@jot/core"
-  import { ALL, app } from "../lib/app.svelte.ts"
+  import { ALL, app, channelLabel } from "../lib/app.svelte.ts"
 
   // BarcodeDetector isn't in TypeScript's DOM types yet.
   interface Detector {
@@ -20,6 +20,12 @@
   let stream: MediaStream | undefined
   let scanTimer: ReturnType<typeof setTimeout> | undefined
   let checked = ""
+  /** What the new device may reach: "" for every open channel, else one channel's id (ADR-0027). */
+  let reach = $state("")
+  /** Make it a temporary device, whatever it asked for. */
+  let keepNothing = $state(false)
+  const openChannels = $derived(app.shownChannels.filter((c) => c.lock === "open" && c.readable))
+  const reachName = $derived(reach ? channelLabel(app.channel(reach)) : "")
 
   // A link in the address bar (scanned with the phone's camera app) or from the scanner.
   $effect(() => {
@@ -38,13 +44,20 @@
     busy = false
     if (typeof r === "string") error = r
     else if (r.approved) error = "That pairing was already used. Start again on the new device."
-    else offer = r
+    else {
+      offer = r
+      reach = ""
+      keepNothing = false
+    }
   }
 
   async function confirm() {
     if (!offer) return
     busy = true
-    const err = await app.pairApprove(offer)
+    const err = await app.pairApprove(offer, {
+      scope: reach ? [reach] : undefined,
+      temporary: keepNothing && !offer.temporary,
+    })
     busy = false
     if (err) error = err
     else {
@@ -127,13 +140,15 @@
 <div class="pair">
   <section>
     <h2>Pair a device</h2>
-    {#if app.temporary}
+    {#if app.temporary || app.scoped}
       <p class="hint">
-        This is a temporary device, so it can't sign other devices in. Use your phone, or a browser
-        you've set up normally.
+        This {app.temporary ? "is a temporary device" : "device reaches only some channels"}, so it
+        can't sign other devices in. Use your phone, or a browser you've set up normally.
       </p>
     {:else if sent}
-      <p role="status">Approved. The new device is signing in and opening your notes.</p>
+      <p role="status">
+        Approved. The new device is signing in and opening {reach ? reachName : "your notes"}.
+      </p>
       <button class="btn" onclick={() => app.go({ view: "feed", channel: ALL })}>Done</button>
     {:else if offer}
       <p class="ask">A device wants to sign in as you</p>
@@ -143,24 +158,48 @@
         <dt>Where</dt>
         <dd data-testid="offer-place">{offer.place ? `near ${offer.place}` : "unknown"}</dd>
         <dt>Kind</dt>
-        <dd>
-          {offer.temporary
+        <dd data-testid="offer-kind">
+          {offer.temporary || keepNothing
             ? "Temporary: forgets everything when its tab closes"
             : "Stays signed in"}
         </dd>
       </dl>
+      <label class="line">
+        <span>It can reach</span>
+        <select class="field" data-testid="offer-reach" bind:value={reach}>
+          <option value="">Every open channel</option>
+          {#each openChannels as c (c.id)}<option value={c.id}>Only {channelLabel(c)}</option
+            >{/each}
+        </select>
+      </label>
+      {#if !offer.temporary}
+        <label class="line">
+          <span>Keep nothing on that device</span>
+          <input type="checkbox" class="switch" bind:checked={keepNothing} />
+        </label>
+      {/if}
       <p class="hint">Check that its screen shows this code:</p>
       <output class="code" data-testid="offer-code">{offer.code}</output>
       <p class="warn" role="note">
         Approve only a device in front of you, where you just chose <b>Pair with your phone</b>. If
         someone sent you this code or link, or asked you to scan it, reject it: approving would give
-        them every open channel.
+        them {reach ? reachName : "every open channel"}.
       </p>
-      <p class="hint">
-        Approving signs that device in and sends it your open key, encrypted to a key only it holds.
-        It can read every open channel until you sign it out in Settings → Devices and re-key your
-        open channels. Locked channels still need their passphrases.
-      </p>
+      {#if reach}
+        <p class="hint" data-testid="offer-scope-hint">
+          Approving sends that device only {reachName}'s key, encrypted to a key only it holds,
+          never your open key. The server sends it nothing from other channels. It can read and add
+          to {reachName}
+          until you sign it out in Settings → Devices; what it already read, it may have kept. Rotating
+          the channel's key (in its options) signs it out and leaves its copy of the key useless.
+        </p>
+      {:else}
+        <p class="hint">
+          Approving signs that device in and sends it your open key, encrypted to a key only it
+          holds. It can read every open channel until you sign it out in Settings → Devices and
+          re-key your open channels. Locked channels still need their passphrases.
+        </p>
+      {/if}
       <div class="row">
         <button class="btn ghost" disabled={busy} onclick={cancel}>Not me, reject</button>
         <button class="btn" disabled={busy} onclick={confirm}
@@ -260,6 +299,18 @@
     border-radius: 12px;
     background: #000;
     object-fit: cover;
+  }
+  .line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .switch {
+    width: 22px;
+    height: 22px;
+    accent-color: var(--accent);
   }
   .row,
   form {

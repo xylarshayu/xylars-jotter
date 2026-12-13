@@ -20,6 +20,8 @@ export interface Env {
 export interface DeviceSession {
   id: string
   temporary: boolean
+  /** The channel ids a scoped device may reach (ADR-0027); null for every channel. */
+  scope: string[] | null
 }
 
 export type AppEnv = {

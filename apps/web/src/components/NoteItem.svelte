@@ -71,13 +71,16 @@
     mode = m
   }
 
+  // A device paired to one channel has nowhere to move a note to (ADR-0027).
+  const canMove = $derived(app.channels.length > 1)
+
   function menu(): MenuItem[] {
     return [
       ...(inSearch ? [{ label: "Jump to", icon: "jump", run: () => app.jumpTo(note) }] : []),
       { label: "Copy", icon: "copy", run: () => void copy() },
       // A question can't be edited: answers are signed over its text (ADR-0022).
       ...(note.ask ? [] : [{ label: "Edit", icon: "edit", run: () => app.startEdit(note) }]),
-      { label: "Move…", icon: "move", run: () => openAt("move") },
+      ...(canMove ? [{ label: "Move…", icon: "move", run: () => openAt("move") }] : []),
       {
         label: "History",
         icon: "history",
@@ -196,9 +199,11 @@
             ><Icon name="edit" size={18} />Edit</button
           >
         {/if}
-        <button class="act" onclick={() => (mode = "move")}
-          ><Icon name="move" size={18} />Move</button
-        >
+        {#if canMove}
+          <button class="act" onclick={() => (mode = "move")}
+            ><Icon name="move" size={18} />Move</button
+          >
+        {/if}
         <button class="act" onclick={showHistory}><Icon name="history" size={18} />History</button>
         {#if note.links.length && !note.previews.length}
           <button class="act" onclick={() => app.fetchPreview(note)}

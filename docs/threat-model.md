@@ -10,25 +10,28 @@ What each party can and cannot learn or do. Crypto details: [ADR-0001](adr/0001-
   ([ADR-0014](adr/0014-locked-names-readable-with-open-key.md)).
 - **Open content**: the same for open channels. Readable by the owner's devices and agents by design.
 - **Open key**: an age hybrid identity that unwraps every open channel's key. Every set-up
-  device holds it: pasted, or sent by pairing ([ADR-0016](adr/0016-device-pairing.md)).
+  device holds it: pasted, or sent by pairing ([ADR-0016](adr/0016-device-pairing.md)). The
+  exception is a device paired to one channel, which holds only that channel's own identity
+  ([ADR-0027](adr/0027-scoped-devices.md)).
 - **Locked passphrases**: exist only in the owner's head. Each locked channel has its own.
 
 ## What the server stores
 
-| Data                                                       | Form                                                               |
-| ---------------------------------------------------------- | ------------------------------------------------------------------ |
-| Note bodies, previews, attachments                         | age ciphertext (hybrid PQ recipients only, checked by the Worker)  |
-| Channel names                                              | age ciphertext to the channel and the open key                     |
-| Open channel keys                                          | age ciphertext to the open key                                     |
-| Locked channel keys                                        | age passphrase files (scrypt, work factor 2^18)                    |
-| Channel recipients (`age1pq1…`)                            | plaintext public keys, so anyone can append                        |
-| Ids, timestamps, sizes, versions, sync sequence, lock kind | plaintext                                                          |
-| Import `source_id`                                         | SHA-256 of `jot-source:v1:<source_id>` (unsalted, for idempotency) |
-| Old note versions                                          | ciphertext, kept as soft history                                   |
-| Pairings (5 minutes at most)                               | a one-time public key, then the open key sealed to it (age)        |
-| Pairings and paired devices (ADR-0019)                     | browser family, OS, city, times; SHA-256 of secrets and tokens     |
-| Push subscriptions (ADR-0024), if notifications are on     | the push service URL per browser, its device, last push time       |
-| Secret-field uploads (ADR-0025), 5 minutes at most         | age ciphertext to one laptop's own key, padded; deleted when taken |
+| Data                                                       | Form                                                                     |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Note bodies, previews, attachments                         | age ciphertext (hybrid PQ recipients only, checked by the Worker)        |
+| Channel names                                              | age ciphertext to the channel and the open key                           |
+| Open channel keys                                          | age ciphertext to the open key                                           |
+| Locked channel keys                                        | age passphrase files (scrypt, work factor 2^18)                          |
+| Channel recipients (`age1pq1…`)                            | plaintext public keys, so anyone can append                              |
+| Ids, timestamps, sizes, versions, sync sequence, lock kind | plaintext                                                                |
+| Import `source_id`                                         | SHA-256 of `jot-source:v1:<source_id>` (unsalted, for idempotency)       |
+| Old note versions                                          | ciphertext, kept as soft history                                         |
+| Pairings (5 minutes at most)                               | a one-time public key, then the open key sealed to it (age)              |
+| Pairings and paired devices (ADR-0019)                     | browser family, OS, city, times; SHA-256 of secrets and tokens           |
+| A scoped device's channels (ADR-0027)                      | channel ids, plaintext; then that channel's key sealed, not the open key |
+| Push subscriptions (ADR-0024), if notifications are on     | the push service URL per browser, its device, last push time             |
+| Secret-field uploads (ADR-0025), 5 minutes at most         | age ciphertext to one laptop's own key, padded; deleted when taken       |
 
 The Worker never holds a decryption key and logs no request bodies or URLs (observability is
 off).
@@ -159,8 +162,9 @@ Response:
    still online it then deletes its own copy and key, but count on it having been copied.
 2. Treat open content as exposed. To rotate the open key, migrate to a fresh deployment with a
    new key (`jot migrate`, [ADR-0015](adr/0015-store-copy-and-open-key-rotation.md)). That
-   re-wraps channel keys but doesn't re-key them, so for a stolen key also move the open notes
-   into new open channels (which re-encrypts them), then delete the old channels.
+   re-wraps channel keys but doesn't re-key them, so for a stolen key also rotate each open
+   channel's key (Channel options → Rotate key…, [ADR-0028](adr/0028-rotate-a-channel-key.md)),
+   which re-encrypts its notes into a new channel and deletes the old key's copies.
 3. Change locked passphrases (Channel options → Change passphrase). Note that this re-wraps the
    same channel key, so it does not protect against someone who already extracted that key.
 
@@ -187,6 +191,28 @@ the new device in with a device session and sends it the open key. Once there:
 
 The six-digit code on both screens protects against scanning the wrong QR, such as one on another
 screen nearby.
+
+### A managed work computer, paired to one channel
+
+A device the owner doesn't control (a company laptop with MDM, endpoint security and a proxy that
+inspects web traffic) can be paired to one open channel only
+([ADR-0027](adr/0027-scoped-devices.md)). Assume the employer sees everything that browser stores,
+holds in memory and sends, and can change the app code it runs. Then:
+
+- **What it can get:** that channel's notes, files, previews, name and key, and their metadata
+  (counts, sizes, timing).
+- **What it can't:** the open key, any other channel's key, name, notes, files or previews, or
+  what changes elsewhere. The phone seals only that channel's identity to the device, and the
+  Worker limits the session: sync and the long poll cover only that channel, and every other
+  note, file and history answers 404. The rows it gets carry the account-wide change counter,
+  so it can tell how many writes happened elsewhere between two of its syncs, not where. It can't make,
+  rename or delete channels, approve pairings or subscribe to notifications.
+  A modified app on that browser can call the API directly, and gets no more.
+- **It stays signed in** by default, keeping that channel's key and notes in the browser; the
+  approver can make it temporary instead. Signing it out ends its session at once, but it may
+  have kept what it already read, and the channel key. For a clean cut, rotate the channel's key
+  ([ADR-0028](adr/0028-rotate-a-channel-key.md)): that signs it out, re-encrypts the notes into a
+  new channel and deletes every copy the old key opens from the server.
 
 ### Someone on the internet, not signed in
 
@@ -230,8 +256,11 @@ protected unless both are broken. Passphrase-wrapped keys use scrypt and ChaCha2
 - Signing a paired device out ends its server access but can't take back the open key it already
   has: it can still read any open-channel ciphertext it obtained until those channels are re-keyed
   ([ADR-0016](adr/0016-device-pairing.md), [ADR-0019](adr/0019-device-sessions.md)).
+- Signing a device paired to one channel out can't take back that channel's key either: rotate
+  the channel's key for a clean cut ([ADR-0028](adr/0028-rotate-a-channel-key.md)). What the
+  device already read, it may have kept.
 - Pairing can be phished (see "Someone on the internet"): the owner's attention at the approval
-  screen is the defence.
+  screen is the defence. Approving a one-channel pairing gives away only that channel.
 - Appended notes are not authenticated: anyone signed in can append to any channel.
   Answers to questions are the exception: they are signed (ADR-0022).
 - Moving a note into a locked channel does not delete its old attachment blobs in R2; they stay

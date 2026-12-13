@@ -180,6 +180,8 @@ export const MAX_PAIRINGS_PER_SOURCE = 3
 /** The open key sealed to one hybrid recipient is about 1.7 KB. */
 export const MAX_PAIRING_KEY_BYTES = 8 * 1024
 export const PAIRING_ID_RE = /^[A-Za-z0-9_-]{22}$/
+/** The most channels one scoped device may reach (ADR-0027). */
+export const MAX_SCOPE_CHANNELS = 8
 /** A device session ends after this long unused (sliding), or when revoked. */
 export const DEVICE_IDLE_MS = 30 * 24 * 3600_000
 /** A temporary device's session: 1 hour unused, 12 hours at most. Its tab forgets it sooner. */
@@ -196,9 +198,16 @@ export const StartPairing = z.object({ recipient: pairingRecipient, temporary: z
 /** `secret` goes only to the new device; the QR carries the id. */
 export const PairingStarted = z.object({ id: pairingId, secret, expiresAt: ms })
 export const ClaimPairing = z.object({ secret })
+/**
+ * The channel ids a scoped device reaches (ADR-0027); null reaches every channel. A scoped device
+ * holds those channels' own keys, never the open key.
+ */
+export const DeviceScope = z.array(id).min(1).max(MAX_SCOPE_CHANNELS).nullable()
+export type DeviceScope = z.output<typeof DeviceScope>
 export const DeviceRow = z.object({
   id: z.string(),
   temporary: z.boolean(),
+  scope: DeviceScope.default(null),
   agent: z.string(),
   place: z.string(),
   createdAt: ms,
@@ -212,7 +221,10 @@ export const PairingClaimed = z.discriminatedUnion("status", [
   z.object({ status: z.literal("pending") }),
   z.object({
     status: z.literal("ready"),
-    /** The open key, sealed to the pairing's recipient. */
+    /**
+     * Sealed to the pairing's recipient: the open key, or for a scoped device (`device.scope`) an
+     * age identity file holding the scope's channel identities.
+     */
     key: b64,
     /** Bearer token for /device-api. Shown once; the Worker keeps only its hash. */
     token: z.string(),
@@ -231,12 +243,23 @@ export const Pairing = z.object({
   approved: z.boolean(),
 })
 export type Pairing = z.output<typeof Pairing>
-/** The open key, as an age file sealed to the pairing's recipient. */
-export const ApprovePairing = z.object({ key: b64 })
+/**
+ * The open key, as an age file sealed to the pairing's recipient. With `scope`, instead the
+ * identities of those open channels (ADR-0027). `temporary` can make the device temporary even if
+ * it didn't ask to be; never the reverse.
+ */
+export const ApprovePairing = z.object({
+  key: b64,
+  scope: DeviceScope.optional(),
+  temporary: z.boolean().optional(),
+})
+export type ApprovePairing = z.output<typeof ApprovePairing>
 export const Me = z.object({
   userId: z.string(),
   /** Set when the request came with a device session rather than through Access. */
-  device: z.object({ id: z.string(), temporary: z.boolean() }).nullable(),
+  device: z
+    .object({ id: z.string(), temporary: z.boolean(), scope: DeviceScope.default(null) })
+    .nullable(),
 })
 export type Me = z.output<typeof Me>
 

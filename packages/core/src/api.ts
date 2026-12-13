@@ -7,6 +7,7 @@ import {
   DumpRows,
   type DumpTable,
   type RestoreBatch,
+  type ApprovePairing,
   type CreateChannel,
   type CreateNote,
   CreateResult,
@@ -130,8 +131,11 @@ export class Api {
     })
   }
 
-  deleteChannel(id: string) {
-    return this.#json(ChannelRow, `/api/channels/${id}`, { method: "DELETE" })
+  /** `purge` also deletes the channel's stored versions and attachments (ADR-0028). */
+  deleteChannel(id: string, opts: { purge?: boolean } = {}) {
+    return this.#json(ChannelRow, `/api/channels/${id}${opts.purge ? "?purge=1" : ""}`, {
+      method: "DELETE",
+    })
   }
 
   createNote(req: CreateNote) {
@@ -242,10 +246,11 @@ export class Api {
   }
 
   /** Signs the new device in and hands it the open key, sealed to its one-time key. */
-  approvePairing(id: string, key: string) {
+  /** `key` is an age file sealed to the new device's one-time key. ADR-0027 adds `scope`. */
+  approvePairing(id: string, req: ApprovePairing) {
     return this.#json(ok, `/api/pairings/${encodeURIComponent(id)}/approve`, {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: JSON.stringify(req),
     })
   }
 
