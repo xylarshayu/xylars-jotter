@@ -199,17 +199,17 @@ inspects web traffic) can be paired to one open channel only
 holds in memory and sends, and can change the app code it runs. Then:
 
 - **What it can get:** that channel's notes, files, previews, name and key, and their metadata
-  (counts, sizes, timing). That is the price of using it there: agents must write to that channel
-  as if the employer reads it.
+  (counts, sizes, timing).
 - **What it can't:** the open key, any other channel's key, name, notes, files or previews, and
   how much or when anything changes elsewhere. The phone seals only that channel's identity to
   the device, and the Worker limits the session: sync, the change counter and the long poll
   cover only that channel, and every other note, file and history answers 404. It can't make,
   rename or delete channels, approve pairings, use notifications or take secret-field uploads.
   A modified app on that browser can call the API directly, and gets no more.
-- **By default it keeps nothing** (temporary). Signing it out ends its session at once, but it
-  may have kept what it already read, and the channel key. For a clean cut, move the notes to a
-  new channel and delete the old one.
+- **It stays signed in** by default, keeping that channel's key and notes in the browser; the
+  approver can make it temporary instead. Signing it out ends its session at once, but it may
+  have kept what it already read, and the channel key. For a clean cut, move the notes to a new
+  channel and delete the old one.
 
 ### Someone on the internet, not signed in
 

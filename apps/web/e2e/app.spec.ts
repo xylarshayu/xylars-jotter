@@ -300,9 +300,11 @@ async function pairWith(
   ).toBeVisible()
   if (opts.reach) {
     await phone.getByTestId("offer-reach").selectOption({ label: `Only ${opts.reach}` })
-    // Limited to one channel, it keeps nothing unless the phone says otherwise.
-    await expect(phone.getByRole("checkbox", { name: "Keep nothing on that device" })).toBeChecked()
-    await expect(phone.getByTestId("offer-kind")).toHaveText(/Temporary: forgets/)
+    // Limited to one channel, it still stays signed in unless the phone says otherwise.
+    await expect(
+      phone.getByRole("checkbox", { name: "Keep nothing on that device" }),
+    ).not.toBeChecked()
+    await expect(phone.getByTestId("offer-kind")).toHaveText("Stays signed in")
     await expect(phone.getByTestId("offer-scope-hint")).toContainText(opts.reach)
   }
   await phone.getByRole("button", { name: "Codes match, approve" }).click()
@@ -407,20 +409,21 @@ test("pairs a device to one channel: it gets that channel only, never the open k
     sees: "synthetic desk note",
   })
 
-  // Only that channel, and nothing kept: the phone made it temporary.
+  // Only that channel. It stays signed in, keeping that channel's key and never the open key.
+  await laptop.reload()
   await expect(laptop.getByRole("link", { name: "Synthetic desk" }).first()).toBeVisible()
   await expect(laptop.getByRole("link", { name: "Inbox" })).toHaveCount(0)
   await expect(laptop.getByRole("button", { name: "New channel" })).toHaveCount(0)
   await laptop.goto("/#/")
   await expect(feed(laptop).getByText("synthetic desk note")).toBeVisible()
   await expect(feed(laptop).getByText("synthetic first note")).toHaveCount(0)
-  expect(await laptop.evaluate(async () => (await indexedDB.databases()).length)).toBe(0)
   const dump = await storageDump(laptop)
+  expect(dump).toContain("AGE-SECRET-KEY-PQ-1")
   expect(dump).not.toContain(openKey)
-  expect(dump).not.toContain("synthetic desk note")
+  expect(dump).not.toContain("synthetic first note")
   await laptop.goto("/#/settings")
   await expect(laptop.getByTestId("scoped-note")).toContainText("Synthetic desk")
-  await expect(laptop.getByTestId("temporary-note")).toBeVisible()
+  await expect(laptop.getByTestId("temporary-note")).toHaveCount(0)
   await expect(laptop.getByRole("link", { name: "Pair a device" })).toHaveCount(0)
 
   // What crossed the network: one channel's rows and notes, no other channel's.

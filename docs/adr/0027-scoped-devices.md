@@ -41,9 +41,10 @@ device gets that identity, never the open key, and a session that reaches only t
   channel's identity and seals it (not the open key) to the new device's one-time key. It sends
   the channel ids with the approval: `POST /pairings/:id/approve {key, scope, temporary}`. The
   Worker accepts only live open channels of that user, at most 8.
-- **Keeps nothing by default.** Choosing one channel ticks _Keep nothing on that device_
-  (temporary, ADR-0016), which the owner can untick. The approver can make a pairing temporary,
-  never the reverse: the device is temporary if either side asked.
+- **Stays signed in by default**, like any paired device: the owner wants the work laptop
+  usable without pairing every morning. The approval screen offers _Keep nothing on that device_
+  (temporary, ADR-0016), unticked. The approver can make a pairing temporary, never the reverse:
+  the device is temporary if either side asked.
 - **The scope lives on the session.** `devices.scope` holds the channel ids (null: everything).
   Every `/device-api` route checks it:
   - `/sync` returns only those channels and their notes. The cursor and `/sync/wait` follow only
@@ -63,10 +64,9 @@ device gets that identity, never the open key, and a session that reaches only t
 
 ## Consequences
 
-- What the employer can learn is the chosen channel: its notes, files, previews, name and key,
-  and its metadata. Nothing from other channels reaches that browser, and nothing it could get
-  from a copy of the database opens with what it holds. Agents must treat that channel as read
-  by the employer.
+- What the device's environment can learn is the chosen channel: its notes, files, previews,
+  name and key, and its metadata. Nothing from other channels reaches that browser, and nothing
+  it could get from a copy of the database opens with what it holds.
 - **Signing it out** stops its session at once. It can't take back the channel key. For a clean
   cut, such as leaving the job: create a new channel, move the notes into it (moving
   re-encrypts), delete the old one, and pair again into the new one.
@@ -74,7 +74,7 @@ device gets that identity, never the open key, and a session that reaches only t
   non-temporary scoped device keeps its old copy of a note that left, until it pairs again, in
   two cases: the note went into a locked channel (the move purges history), or it was edited
   again in its new channel before the device next synced. It already had that plaintext. A
-  temporary device starts empty each time, so neither applies to the default.
+  temporary device starts empty each time, so neither applies there.
 - The server knows which channels each device reaches (ids are already plaintext metadata).
 - The worker filters more, with JSON scope lists (`json_each`). Full devices, Access and the CLI
   are unchanged. No invariant changes: channel ids are already plaintext metadata.

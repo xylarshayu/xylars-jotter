@@ -27,12 +27,6 @@
   const openChannels = $derived(app.shownChannels.filter((c) => c.lock === "open" && c.readable))
   const reachName = $derived(reach ? channelLabel(app.channel(reach)) : "")
 
-  function chooseReach(id: string) {
-    reach = id
-    // A device limited to one channel is usually someone else's computer: keep nothing there.
-    keepNothing = !!id
-  }
-
   // A link in the address bar (scanned with the phone's camera app) or from the scanner.
   $effect(() => {
     const r = app.route
@@ -52,7 +46,8 @@
     else if (r.approved) error = "That pairing was already used. Start again on the new device."
     else {
       offer = r
-      chooseReach("")
+      reach = ""
+      keepNothing = false
     }
   }
 
@@ -171,12 +166,7 @@
       </dl>
       <label class="line">
         <span>It can reach</span>
-        <select
-          class="field"
-          data-testid="offer-reach"
-          value={reach}
-          onchange={(e) => chooseReach(e.currentTarget.value)}
-        >
+        <select class="field" data-testid="offer-reach" bind:value={reach}>
           <option value="">Every open channel</option>
           {#each openChannels as c (c.id)}<option value={c.id}>Only {channelLabel(c)}</option
             >{/each}
