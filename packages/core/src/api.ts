@@ -131,8 +131,11 @@ export class Api {
     })
   }
 
-  deleteChannel(id: string) {
-    return this.#json(ChannelRow, `/api/channels/${id}`, { method: "DELETE" })
+  /** `purge` also deletes the channel's stored versions and attachments (ADR-0028). */
+  deleteChannel(id: string, opts: { purge?: boolean } = {}) {
+    return this.#json(ChannelRow, `/api/channels/${id}${opts.purge ? "?purge=1" : ""}`, {
+      method: "DELETE",
+    })
   }
 
   createNote(req: CreateNote) {

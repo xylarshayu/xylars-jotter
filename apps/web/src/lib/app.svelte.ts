@@ -1235,6 +1235,33 @@ class App {
     }
   }
 
+  /**
+   * Gives an open channel a new key (ADR-0028). It comes back as a new channel with the same
+   * name; this device keeps it hidden or picked for writing if the old one was.
+   */
+  async rotateChannel(id: string): Promise<boolean> {
+    try {
+      const next = await this.nb.rotateChannel(id)
+      const hidden = this.settings.hiddenChannels
+      if (hidden.includes(id))
+        this.updateSettings({ hiddenChannels: [...hidden.filter((h) => h !== id), next.id] })
+      if (this.composeTo === id) this.#remember(next.id)
+      await this.refresh()
+      this.go({ view: "feed", channel: next.id })
+      this.toast("New key. Devices paired to this channel are signed out: pair them again.")
+      return true
+    } catch (e) {
+      await this.refresh()
+      this.toast(
+        e instanceof Error && e.message === "rotation_incomplete"
+          ? "Not every note could move. The old channel is still there; try again."
+          : describe(e),
+        "error",
+      )
+      return false
+    }
+  }
+
   async deleteChannel(id: string): Promise<boolean> {
     try {
       await this.nb.deleteChannel(id)

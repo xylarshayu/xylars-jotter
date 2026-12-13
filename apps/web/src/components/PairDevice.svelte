@@ -190,8 +190,8 @@
           Approving sends that device only {reachName}'s key, encrypted to a key only it holds,
           never your open key. The server sends it nothing from other channels. It can read and add
           to {reachName}
-          until you sign it out in Settings → Devices; what it already read, it may have kept, so move
-          those notes to a new channel if that matters.
+          until you sign it out in Settings → Devices; what it already read, it may have kept. Rotating
+          the channel's key (in its options) signs it out and leaves its copy of the key useless.
         </p>
       {:else}
         <p class="hint">

@@ -3,7 +3,7 @@
   import { app, channelLabel } from "../lib/app.svelte.ts"
 
   let { channel }: { channel: ChannelView } = $props()
-  let mode = $state<"menu" | "rename" | "passphrase" | "delete">("menu")
+  let mode = $state<"menu" | "rename" | "passphrase" | "rotate" | "delete">("menu")
   let name = $state("")
   let oldPass = $state("")
   let newPass = $state("")
@@ -33,6 +33,12 @@
     busy = false
   }
 
+  async function rotate() {
+    busy = true
+    if (await app.rotateChannel(channel.id)) app.panel = null
+    busy = false
+  }
+
   async function remove() {
     busy = true
     if (await app.deleteChannel(channel.id)) app.panel = null
@@ -57,6 +63,9 @@
         <button class="btn ghost" onclick={() => app.setHidden(channel.id, false)}>Unhide</button>
       {:else}
         <button class="btn ghost" onclick={() => app.setHidden(channel.id, true)}>Hide</button>
+      {/if}
+      {#if !app.scoped && channel.lock === "open" && channel.readable}
+        <button class="btn ghost" onclick={() => start("rotate")}>Rotate key…</button>
       {/if}
       {#if !app.scoped}
         <button class="btn ghost danger" onclick={() => start("delete")}>Delete channel</button>
@@ -112,6 +121,21 @@
         >
       </div>
     </form>
+  {:else if mode === "rotate"}
+    <div class="col">
+      <p class="hint" data-testid="rotate-hint">
+        Gives {channelLabel(channel)} a new key. Its notes, previews and files are re-encrypted into a
+        new channel with the same name, and the old key's copies are deleted from the server, with each
+        note's earlier versions. Devices paired to this channel are signed out; pair them again. Notes
+        a device already read, it may have kept.
+      </p>
+      <div class="row end">
+        <button class="btn ghost" disabled={busy} onclick={() => (mode = "menu")}>Cancel</button>
+        <button class="btn" disabled={busy} onclick={rotate}
+          >{busy ? "Rotating…" : "Rotate key"}</button
+        >
+      </div>
+    </div>
   {:else}
     <div class="col">
       <p class="hint">

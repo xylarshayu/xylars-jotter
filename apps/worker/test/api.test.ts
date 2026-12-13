@@ -1101,7 +1101,7 @@ describe("scoped devices (ADR-0027)", () => {
       a.uploadAttachment(ref.id, desk.id, await encryptTo(desk.recipient, "x")),
     ).rejects.toMatchObject({ status: 409 })
 
-    // Not for it: channels, pairing, other devices, notifications, taking a secret.
+    // Not for it: channels, pairing, other devices, push subscriptions.
     const scoped = { status: 403, code: "scoped_device" }
     await expect(
       a.createChannel(
@@ -1116,8 +1116,13 @@ describe("scoped devices (ADR-0027)", () => {
     await expect(
       approvePairing(a, laptop, (await generateKeyPair()).identity),
     ).rejects.toMatchObject(scoped)
-    await expect(a.pushNotify()).rejects.toMatchObject(scoped)
-    await expect(a.takeSecret(newId())).rejects.toMatchObject(scoped)
+    await expect(a.pushKey()).rejects.toMatchObject(scoped)
+    await expect(a.pushSubscribe("https://fcm.googleapis.com/x")).rejects.toMatchObject(scoped)
+    // A laptop paired to Desk asks questions there: it may wake the phone and take a secret.
+    expect(await a.pushNotify()).toMatchObject({ sent: 0 })
+    const secret = "syntheticSecretId00001"
+    await a.putSecret(secret, new Uint8Array([1, 2, 3]))
+    expect(await a.takeSecret(secret)).toEqual(new Uint8Array([1, 2, 3]))
     const full = await pairFull()
     expect((await a.devices()).map((d) => d.id)).toEqual([dev.device.id])
     await expect(a.revokeDevice(full.device.id)).rejects.toMatchObject(scoped)
@@ -1150,11 +1155,40 @@ describe("scoped devices (ADR-0027)", () => {
     expect(await dev.nb.notes()).toEqual([])
     // Gone from its channel, the note and its history are out of reach.
     await expect(dev.api.versions(inDesk.id)).rejects.toMatchObject({ status: 404 })
-    // Once moved on, later changes elsewhere don't reach it at all.
+    // Once moved on, later changes elsewhere don't reach it at all, a new preview included.
     const after = page.cursor
+    await api().updatePreview(inDesk.id, null)
+    expect((await dev.api.sync(after)).notes).toEqual([])
     await nb.editNote(inDesk.id, "synthetic third draft")
     expect((await dev.api.sync(after)).notes).toEqual([])
     expect(await dev.api.waitForChange(after, { timeoutS: 0 })).toBe(after)
+    // A device paired later gets no tombstones for notes that left before.
+    const moved = await nb.addNote(desk.id, "synthetic note that leaves")
+    await nb.moveNote(moved.id, other.id)
+    const late = await pairScoped(nb, [desk.id])
+    expect((await late.api.sync(0)).notes.map((n) => n.id)).not.toContain(moved.id)
+  })
+
+  it("can't purge history, or write into a deleted channel", async () => {
+    const { nb, desk, inDesk } = await account()
+    const dev = await pairScoped(nb, [desk.id])
+    const [row] = (await dev.api.sync(0)).notes
+    await expect(
+      dev.api.updateNote(inDesk.id, {
+        baseVersion: row!.version,
+        body: await sealed(desk.recipient, "synthetic purge"),
+        purgeHistory: true,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "scoped_device" })
+    const gone = await nb.createChannel({ name: "Gone", lock: "open" })
+    await api().deleteChannel(gone.id)
+    await expect(
+      api().createNote({
+        id: newId(),
+        channelId: gone.id,
+        body: await sealed(gone.recipient, "x"),
+      }),
+    ).rejects.toMatchObject({ status: 404 })
   })
 
   it("takes only live open channels; the approver can make it temporary, never the reverse", async () => {
@@ -1193,4 +1227,58 @@ describe("scoped devices (ADR-0027)", () => {
   /** A browser that isn't signed in to anything. */
   const stranger = () =>
     new Api({ baseUrl: "http://localhost", fetch: (i, init) => SELF.fetch(i as string, init) })
+
+  it("rotates a channel's key: new identity, history and old files gone, its devices out (ADR-0028)", async () => {
+    const { nb, open, desk, other, vault, inDesk, elsewhere } = await account()
+    const data = crypto.getRandomValues(new Uint8Array(4096))
+    const ref = await nb.addAttachment(desk.id, data, "image/png", { name: "synthetic.png" })
+    const withFile = await nb.addNote(desk.id, "synthetic note with a file", { attachments: [ref] })
+    await nb.editNote(inDesk.id, "synthetic desk note, edited")
+    const gone = await nb.addNote(desk.id, "synthetic deleted note")
+    await nb.deleteNote(gone.id)
+    const dev = await pairScoped(nb, [desk.id])
+    const full = await pairFull()
+    // Approved for the old channel but not claimed yet: it never gets a session.
+    const pending = await startPairing(api(), "http://localhost", { temporary: false })
+    await approveScopedPairing(
+      api(),
+      await checkPairing(api(), pending.link),
+      await nb.channelKeys([desk.id]),
+    )
+
+    const next = await nb.rotateChannel(desk.id)
+    await expect(receivePairing(api(), pending)).rejects.toMatchObject({ status: 404 })
+    expect(next.id).not.toBe(desk.id)
+    expect(next.recipient).not.toBe(desk.recipient)
+    expect(nb.replica.channels.get(desk.id)?.deletedAt).not.toBeNull()
+
+    // Every live note moved, readable, with no history left under the old key.
+    const fresh = new Notebook({ api: api() })
+    await fresh.keys.setOpenKey(open.identity)
+    await fresh.sync()
+    expect((await fresh.channelViews()).find((v) => v.id === next.id)?.name).toBe("Desk")
+    const texts = (await fresh.notes(next.id)).map((n) => n.text).sort()
+    expect(texts).toEqual(["synthetic desk note, edited", "synthetic note with a file"])
+    expect(await api().versions(inDesk.id)).toEqual([])
+    const [moved] = (await fresh.notes(next.id)).filter((n) => n.id === withFile.id)
+    expect(moved!.attachments[0]!.id).not.toBe(ref.id)
+    expect(await fresh.readAttachment(next.id, moved!.attachments[0]!)).toEqual(data)
+    await expect(api().downloadAttachment(ref.id)).rejects.toMatchObject({ status: 404 })
+    const left = await env.DB.prepare(
+      `SELECT (SELECT COUNT(*) FROM note_versions WHERE channel_id = ?1) +
+              (SELECT COUNT(*) FROM attachments WHERE channel_id = ?1) AS n`,
+    )
+      .bind(desk.id)
+      .first<{ n: number }>()
+    expect(left?.n).toBe(0)
+    // The other channel is untouched.
+    expect((await fresh.notes(other.id)).map((n) => n.id)).toEqual([elsewhere.id])
+
+    // The device paired to the old channel is signed out; others aren't.
+    await expect(dev.api.me()).rejects.toMatchObject({ code: "session_revoked" })
+    expect((await api(full.token).me()).device?.id).toBe(full.device.id)
+    // Only live open channels rotate.
+    await expect(nb.rotateChannel(desk.id)).rejects.toThrow("unknown channel")
+    await expect(nb.rotateChannel(vault.id)).rejects.toThrow("only an open channel")
+  })
 })

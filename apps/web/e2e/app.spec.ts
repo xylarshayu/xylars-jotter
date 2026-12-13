@@ -435,12 +435,26 @@ test("pairs a device to one channel: it gets that channel only, never the open k
   }
   expect(ids.size).toBe(1)
 
-  // The phone lists it with its reach, and can sign it out.
+  // The phone lists it with its reach.
   const list = await deviceList(page)
   await expect(list.getByTestId("device-scope")).toHaveText("Only Synthetic desk")
-  await list.getByRole("button", { name: "Sign out…" }).click()
-  await list.getByRole("button", { name: "Sign out", exact: true }).click()
+
+  // Rotating the channel's key (ADR-0028) signs it out; the notes stay, under a new key.
+  const sidebar = page.getByRole("navigation", { name: "Channels" })
+  await page.goto("/#/")
+  await sidebar.getByRole("link", { name: /^Synthetic desk/ }).click()
+  await page.getByRole("button", { name: "Channel options" }).click()
+  await page.getByRole("button", { name: "Rotate key…" }).click()
+  await expect(page.getByTestId("rotate-hint")).toContainText("signed out")
+  await page.getByRole("button", { name: "Rotate key", exact: true }).click()
+  await expect(page.getByText(/^New key\./)).toBeVisible()
+  await expect(feed(page).getByText("synthetic desk note")).toBeVisible()
+  await expect(sidebar.getByRole("link", { name: /^Synthetic desk/ })).toHaveCount(1)
+  await deviceList(page)
   await expect(page.getByText("No paired devices.")).toBeVisible()
+  await laptop.reload()
+  await expect(laptop.getByText("signed out from another device")).toBeVisible({ timeout: 10_000 })
+  expect(await storageDump(laptop)).not.toContain("AGE-SECRET-KEY-PQ-1")
   await ctx.close()
 })
 

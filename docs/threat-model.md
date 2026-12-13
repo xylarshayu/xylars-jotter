@@ -162,8 +162,9 @@ Response:
    still online it then deletes its own copy and key, but count on it having been copied.
 2. Treat open content as exposed. To rotate the open key, migrate to a fresh deployment with a
    new key (`jot migrate`, [ADR-0015](adr/0015-store-copy-and-open-key-rotation.md)). That
-   re-wraps channel keys but doesn't re-key them, so for a stolen key also move the open notes
-   into new open channels (which re-encrypts them), then delete the old channels.
+   re-wraps channel keys but doesn't re-key them, so for a stolen key also rotate each open
+   channel's key (Channel options → Rotate key…, [ADR-0028](adr/0028-rotate-a-channel-key.md)),
+   which re-encrypts its notes into a new channel and deletes the old key's copies.
 3. Change locked passphrases (Channel options → Change passphrase). Note that this re-wraps the
    same channel key, so it does not protect against someone who already extracted that key.
 
@@ -200,16 +201,18 @@ holds in memory and sends, and can change the app code it runs. Then:
 
 - **What it can get:** that channel's notes, files, previews, name and key, and their metadata
   (counts, sizes, timing).
-- **What it can't:** the open key, any other channel's key, name, notes, files or previews, and
-  how much or when anything changes elsewhere. The phone seals only that channel's identity to
-  the device, and the Worker limits the session: sync, the change counter and the long poll
-  cover only that channel, and every other note, file and history answers 404. It can't make,
-  rename or delete channels, approve pairings, use notifications or take secret-field uploads.
+- **What it can't:** the open key, any other channel's key, name, notes, files or previews, or
+  what changes elsewhere. The phone seals only that channel's identity to the device, and the
+  Worker limits the session: sync and the long poll cover only that channel, and every other
+  note, file and history answers 404. The rows it gets carry the account-wide change counter,
+  so it can tell how many writes happened elsewhere between two of its syncs, not where. It can't make,
+  rename or delete channels, approve pairings or subscribe to notifications.
   A modified app on that browser can call the API directly, and gets no more.
 - **It stays signed in** by default, keeping that channel's key and notes in the browser; the
   approver can make it temporary instead. Signing it out ends its session at once, but it may
-  have kept what it already read, and the channel key. For a clean cut, move the notes to a new
-  channel and delete the old one.
+  have kept what it already read, and the channel key. For a clean cut, rotate the channel's key
+  ([ADR-0028](adr/0028-rotate-a-channel-key.md)): that signs it out, re-encrypts the notes into a
+  new channel and deletes every copy the old key opens from the server.
 
 ### Someone on the internet, not signed in
 
@@ -253,8 +256,9 @@ protected unless both are broken. Passphrase-wrapped keys use scrypt and ChaCha2
 - Signing a paired device out ends its server access but can't take back the open key it already
   has: it can still read any open-channel ciphertext it obtained until those channels are re-keyed
   ([ADR-0016](adr/0016-device-pairing.md), [ADR-0019](adr/0019-device-sessions.md)).
-- Signing a device paired to one channel out can't take back that channel's key either: move the
-  notes to a new channel for a clean cut ([ADR-0027](adr/0027-scoped-devices.md)).
+- Signing a device paired to one channel out can't take back that channel's key either: rotate
+  the channel's key for a clean cut ([ADR-0028](adr/0028-rotate-a-channel-key.md)). What the
+  device already read, it may have kept.
 - Pairing can be phished (see "Someone on the internet"): the owner's attention at the approval
   screen is the defence. Approving a one-channel pairing gives away only that channel.
 - Appended notes are not authenticated: anyone signed in can append to any channel.

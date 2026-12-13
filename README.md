@@ -51,8 +51,9 @@ Cloudflare account, jump to the [quick start](#quick-start-local-no-cloudflare-a
   everything when the tab closes.
 - **A device for one channel.** On a work laptop, approve it for one open channel only. It gets
   that channel's key, never the open key, and the server sends it nothing from other channels: not
-  notes, files, names or even how often they change
-  ([ADR-0027](docs/adr/0027-scoped-devices.md)).
+  notes, files or names, only a change counter that shows how many writes happened elsewhere
+  ([ADR-0027](docs/adr/0027-scoped-devices.md)). _Rotate key…_ cuts such a device off for good
+  ([ADR-0028](docs/adr/0028-rotate-a-channel-key.md)).
 - **Yours to run.** A Worker, D1 and R2 on your own Cloudflare account, with the API behind
   Cloudflare Access (the pairing and paired-device routes sit outside it and check their own tokens,
   [ADR-0019](docs/adr/0019-device-sessions.md)). No hosted version and no telemetry.
@@ -293,8 +294,10 @@ The [threat model](docs/threat-model.md) lists the limits in full. The ones that
   to asks are signed.
 - **Lose every copy of the open key and the open channels are gone.** There is no recovery.
 - **Signing a device out cannot take back the key it already has**: the open key, or for a device
-  paired to one channel, that channel's key. There is no in-place open-key rotation yet. `jot migrate` moves you to a fresh deployment with a new open key, but it
-  re-wraps the existing channel keys and does not replace them.
+  paired to one channel, that channel's key. An open channel's key can be rotated, which deletes
+  the server's copies under the old key. There is no in-place open-key rotation yet. `jot migrate`
+  moves you to a fresh deployment with a new open key, but it re-wraps the existing channel keys and
+  does not replace them.
 - **Pairing can be phished** if you approve a code someone sent you. The approval screen is the
   defence, and it says so.
 - **A locked passphrase is only as strong as you make it.** The wrapped key can be attacked offline

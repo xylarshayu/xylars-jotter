@@ -137,10 +137,11 @@ const LEFT_SCOPE = (p: string) => `SELECT v.note_id FROM note_versions v
  * one index lookup (notes_by_channel), so the long poll stays cheap. A note moved out bumps its old
  * channel's row too, so moves show here as well.
  */
-const SCOPED_HEAD = `SELECT max(s) AS seq FROM (
+const scopedHead = (p: string) => `SELECT max(s) AS seq FROM (
   SELECT (SELECT max(seq) FROM notes WHERE user_id = ?1 AND channel_id = j.value) AS s
-    FROM json_each(?2) j
-  UNION ALL SELECT max(seq) FROM channels WHERE user_id = ?1 AND ${IN_SCOPE("id", "?2")})`
+    FROM json_each(${p}) j
+  UNION ALL SELECT max(seq) FROM channels WHERE user_id = ?1 AND ${IN_SCOPE("id", p)})`
+const SCOPED_HEAD = scopedHead("?2")
 
 /** The change counter this request may see: the account's, or a scoped device's own. */
 function headStmt(c: C) {
@@ -233,8 +234,13 @@ function pageSql(cols: string, table: string, order: string, bytes: string, wher
   ORDER BY t.${order}`
 }
 
-/** Notes a scoped device syncs: its channels' notes and those that just left them (?4). */
-const SCOPED_NOTES = `AND (${IN_SCOPE("channel_id", "?4")} OR id IN (${LEFT_SCOPE("?4")}))`
+/**
+ * Notes a scoped device syncs: its channels' notes, and those that left them (?4). A tombstone
+ * goes out with the move, whose seq is also its old channel's, so never past the scoped head: a
+ * later preview change in the new channel doesn't send it again. A first sync gets none.
+ */
+const SCOPED_NOTES = `AND (${IN_SCOPE("channel_id", "?4")} OR (?2 > 0 AND id IN (${LEFT_SCOPE("?4")})
+  AND seq <= (${scopedHead("?4")})))`
 const NOTE_PAGE = pageSql(NOTE_COLS, "notes", "seq", NOTE_BYTES)
 const SCOPED_NOTE_PAGE = pageSql(NOTE_COLS, "notes", "seq", NOTE_BYTES, SCOPED_NOTES)
 
@@ -259,7 +265,8 @@ api.get("/sync", async (c) => {
   const uid = c.get("userId")
   const scope = scopeJson(c)
   // A scoped device (ADR-0027) sees only its channels: their rows, their notes, and a change
-  // counter made of those alone, so it can't count or time writes elsewhere.
+  // counter made of those alone, so it isn't woken or paged by writes elsewhere. The counter's
+  // values are still account-wide: comparing two of them counts writes elsewhere in between.
   const notesWhere = scope ? `AND ${IN_SCOPE("channel_id", "?3")}` : ""
   // One batch = one consistent snapshot. `count` (a first sync's progress) reads only the index.
   const [user, channels, notes, remaining] = await c.env.DB.batch([
@@ -372,22 +379,64 @@ api.patch("/channels/:id", async (c) => {
   return c.json(channelOut((await getChannel(c, id))!))
 })
 
+/** Where an attachment's ciphertext lives in R2. */
+const r2key = (uid: string, id: string) => `u/${uid}/a/${id}`
+
 api.delete("/channels/:id", async (c) => {
   notScoped(c)
   const id = param(c, "id")
   await liveChannel(c, id)
-  const live = await c.env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM notes WHERE user_id = ? AND channel_id = ? AND deleted_at IS NULL",
-  )
-    .bind(c.get("userId"), id)
-    .first<{ n: number }>()
-  if ((live?.n ?? 0) > 0) throw new HttpError(409, "channel_not_empty")
-  await c.env.DB.batch([
+  const uid = c.get("userId")
+  const db = c.env.DB
+  // Only while empty, checked in the write itself, so a note added meanwhile keeps it alive.
+  const stmts = [
     bump(c),
-    c.env.DB.prepare(
-      `UPDATE channels SET deleted_at = ?2, updated_at = ?2, seq = ${SEQ} WHERE user_id = ?1 AND id = ?3`,
-    ).bind(c.get("userId"), Date.now(), id),
-  ])
+    db
+      .prepare(
+        `UPDATE channels SET deleted_at = ?2, updated_at = ?2, seq = ${SEQ}
+         WHERE user_id = ?1 AND id = ?3 AND deleted_at IS NULL AND NOT EXISTS (
+           SELECT 1 FROM notes WHERE user_id = ?1 AND channel_id = ?3 AND deleted_at IS NULL)`,
+      )
+      .bind(uid, Date.now(), id),
+  ]
+  // A key rotation (ADR-0028) also drops what is still sealed to the old key: the versions stored
+  // in this channel and its attachments. Devices and pending pairings that reach it are signed
+  // out with it. Each statement runs only if the channel was deleted above.
+  const purge = c.req.query("purge") === "1"
+  if (purge) {
+    const gone =
+      "EXISTS (SELECT 1 FROM channels WHERE user_id = ?1 AND id = ?2 AND deleted_at IS NOT NULL)"
+    const reaches = (t: string) => `EXISTS (SELECT 1 FROM json_each(${t}.scope) WHERE value = ?2)`
+    stmts.push(
+      db
+        .prepare(`DELETE FROM note_versions WHERE user_id = ?1 AND channel_id = ?2 AND ${gone}`)
+        .bind(uid, id),
+      db
+        .prepare(
+          `UPDATE devices SET revoked_at = ?3 WHERE user_id = ?1 AND revoked_at IS NULL
+           AND scope IS NOT NULL AND ${reaches("devices")} AND ${gone}`,
+        )
+        .bind(uid, id, Date.now()),
+      db
+        .prepare(
+          `DELETE FROM pairings WHERE user_id = ?1 AND scope IS NOT NULL AND ${reaches("pairings")} AND ${gone}`,
+        )
+        .bind(uid, id),
+      db
+        .prepare(
+          `DELETE FROM attachments WHERE user_id = ?1 AND channel_id = ?2 AND ${gone} RETURNING id`,
+        )
+        .bind(uid, id),
+    )
+  }
+  const results = await db.batch(stmts)
+  if (results[1]!.meta.changes !== 1) throw new HttpError(409, "channel_not_empty")
+  if (purge) {
+    // The blobs go last: one left by a failure here is sealed to the old key and listed nowhere.
+    const files = results.at(-1)!.results as { id: string }[]
+    const keys = files.map((r) => r2key(uid, r.id))
+    for (let i = 0; i < keys.length; i += 1000) await c.env.FILES.delete(keys.slice(i, i + 1000))
+  }
   return c.json(channelOut((await getChannel(c, id))!))
 })
 
@@ -418,9 +467,11 @@ api.post("/notes", async (c) => {
   const now = Date.now()
   await c.env.DB.batch([
     bump(c),
+    // Only into a live channel, checked in the write itself: a delete may have come in between.
     c.env.DB.prepare(
       `INSERT INTO notes (user_id, id, channel_id, version, body, preview, size, source_hash, created_at, updated_at, deleted_at, seq)
-       VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ${SEQ})`,
+       SELECT ?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ${SEQ}
+       WHERE EXISTS (SELECT 1 FROM channels WHERE user_id = ?1 AND id = ?3 AND deleted_at IS NULL)`,
     ).bind(
       uid,
       req.id,
@@ -433,7 +484,9 @@ api.post("/notes", async (c) => {
       now,
     ),
   ])
-  return c.json({ note: noteOut((await getNote(c, req.id))!), duplicate: false }, 201)
+  const created = await getNote(c, req.id)
+  if (!created) throw new HttpError(404, "channel_not_found")
+  return c.json({ note: noteOut(created), duplicate: false }, 201)
 })
 
 api.put("/notes/:id", async (c) => {
@@ -443,6 +496,8 @@ api.put("/notes/:id", async (c) => {
   const note = await getNote(c, id)
   if (!note || note.deleted_at !== null) throw new HttpError(404, "note_not_found")
   if (note.version !== req.baseVersion) throw new HttpError(409, "version_conflict")
+  // Purging deletes every stored version, also those kept in other channels.
+  if (req.purgeHistory) notScoped(c)
   const target = await liveChannel(c, req.channelId ?? note.channel_id)
   if (target.id !== note.channel_id && target.lock === "locked" && !req.purgeHistory) {
     // Moving into a locked channel must not leave older copies readable elsewhere.
@@ -479,7 +534,8 @@ api.put("/notes/:id", async (c) => {
   stmts.push(
     c.env.DB.prepare(
       `UPDATE notes SET channel_id = ?3, version = version + 1, body = ?4, preview = ${keepPreview ? "preview" : "?5"}, size = ?6, updated_at = ?7, seq = ${SEQ}
-       WHERE user_id = ?1 AND id = ?2 AND version = ?8 AND deleted_at IS NULL`,
+       WHERE user_id = ?1 AND id = ?2 AND version = ?8 AND deleted_at IS NULL
+         AND EXISTS (SELECT 1 FROM channels WHERE user_id = ?1 AND id = ?3 AND deleted_at IS NULL)`,
     ).bind(uid, id, target.id, body, preview, body.length, now, req.baseVersion),
   )
   const results = await c.env.DB.batch(stmts)
@@ -547,8 +603,6 @@ api.get("/notes/:id/versions", async (c) => {
 })
 
 /* ---------------------------- attachments --------------------------- */
-
-const r2key = (uid: string, id: string) => `u/${uid}/a/${id}`
 
 /** Enough to hold any age header this app writes (one or two hybrid stanzas, ~1.7 KB each). */
 const AGE_HEAD_BYTES = 16 * 1024

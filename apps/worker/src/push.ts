@@ -123,6 +123,7 @@ async function needVapid(c: C): Promise<Vapid> {
 export const push = new Hono<AppEnv>()
 
 // A scoped device (ADR-0027) gets no pushes: they would tell it when questions are asked elsewhere.
+// It may send one, empty like every push, when it asks a question (`jot ask` on a paired laptop).
 push.get("/push", async (c) => {
   notScoped(c)
   return c.json({ key: (await vapid(c.env))?.public ?? null })
@@ -164,7 +165,6 @@ push.delete("/push/subscriptions", async (c) => {
 })
 
 push.post("/push/notify", async (c) => {
-  notScoped(c)
   notTemporary(c)
   const v = await needVapid(c)
   const { ttl = DEFAULT_TTL_S } = await parse(c, Notify)
@@ -232,6 +232,9 @@ push.post("/push/notify", async (c) => {
       ),
     )
   }
+  // A scoped device learns nothing from the counts: how many browsers there are, or whether
+  // another session pushed in the last few seconds (a question asked elsewhere).
+  if (c.get("device")?.scope) return c.json({ sent: 0, failed: 0, gone: 0, skipped: 0 })
   // Never log endpoints: they identify the owner's browsers.
   return c.json({ sent, failed, gone: gone.length, skipped: (total ?? 0) - results.length })
 })

@@ -6,7 +6,7 @@
 import { Hono } from "hono"
 import type { AppEnv } from "./env.ts"
 import { type C, HttpError } from "./http.ts"
-import { notScoped, notTemporary } from "./sessions.ts"
+import { notTemporary } from "./sessions.ts"
 
 export const SECRET_TTL_MS = 5 * 60_000
 /** Sealed secrets are padded to 512 bytes plus the age header; 4 KB leaves room. */
@@ -56,9 +56,9 @@ secrets.put("/secrets/:id", async (c) => {
   return c.json({ ok: true })
 })
 
-// Laptops take secrets. A scoped device (ADR-0027) may send one, never take one.
+// Laptops take secrets, a laptop paired to one channel too (ADR-0027). Each is sealed to the one
+// laptop's own key, and its id is only in the answer, in the channel the question was asked in.
 secrets.post("/secrets/:id/take", async (c) => {
-  notScoped(c)
   const id = secretId(c)
   await sweep(c).run()
   const row = await c.env.DB.prepare(

@@ -1,7 +1,8 @@
 # ADR-0027: Scoped devices reach one open channel, and hold only its key
 
 Status: accepted (2026-12-13). Amends [ADR-0016](0016-device-pairing.md) and
-[ADR-0019](0019-device-sessions.md).
+[ADR-0019](0019-device-sessions.md). Amended by [ADR-0028](0028-rotate-a-channel-key.md):
+rotating a channel's key signs out the devices paired to it.
 
 ## Context
 
@@ -48,13 +49,18 @@ device gets that identity, never the open key, and a session that reaches only t
 - **The scope lives on the session.** `devices.scope` holds the channel ids (null: everything).
   Every `/device-api` route checks it:
   - `/sync` returns only those channels and their notes. The cursor and `/sync/wait` follow only
-    those rows, so the device can't count or time writes elsewhere. A note moved out of the
-    channel arrives as an empty tombstone, so the device drops its copy.
+    those rows, so the long poll isn't woken by writes elsewhere. The rows still carry the
+    account-wide change counter, so between two of its own syncs the device can tell how many
+    writes happened elsewhere, not where or what (per-channel counters would close this; not
+    built). A note moved out of the channel arrives once as an empty tombstone, so the device
+    drops its copy; a device paired later never sees it.
   - Notes, previews, history and attachments outside the scope answer 404, as if they didn't
-    exist. A note can't be moved out, and an import `sourceHash` is refused (its duplicate
+    exist. A note can't be moved out or have its history purged, and an import `sourceHash` is refused (its duplicate
     check would otherwise return another channel's row).
-  - It can't create, rename or delete channels, approve pairings, use push or take secret-field
-    uploads. Settings → Devices shows it only itself.
+  - It can't create, rename or delete channels, approve pairings, or subscribe to push.
+    Settings → Devices shows it only itself. It can ask questions in its channel: wake the
+    owner's browsers with an empty push (the answer carries no counts), and take a secret-field upload sealed to its own
+    laptop key (ADR-0025), whose id is only in an answer in its channel.
 - **The device reads what the key opens.** The key ring holds channel identities next to (or
   instead of) the open key, matched by recipient. Notes, previews, attachments and the channel's
   name open with the channel identity: names are sealed to the channel and the open key
@@ -68,15 +74,14 @@ device gets that identity, never the open key, and a session that reaches only t
   name and key, and its metadata. Nothing from other channels reaches that browser, and nothing
   it could get from a copy of the database opens with what it holds.
 - **Signing it out** stops its session at once. It can't take back the channel key. For a clean
-  cut, such as leaving the job: create a new channel, move the notes into it (moving
-  re-encrypts), delete the old one, and pair again into the new one.
+  cut, such as leaving the job, rotate the channel's key (ADR-0028).
 - The tombstone for a note that left is found from its newest stored version. So a
   non-temporary scoped device keeps its old copy of a note that left, until it pairs again, in
   two cases: the note went into a locked channel (the move purges history), or it was edited
   again in its new channel before the device next synced. It already had that plaintext. A
   temporary device starts empty each time, so neither applies there.
 - The server knows which channels each device reaches (ids are already plaintext metadata).
-- The worker filters more, with JSON scope lists (`json_each`). Full devices, Access and the CLI
-  are unchanged. No invariant changes: channel ids are already plaintext metadata.
+- The worker filters more, with JSON scope lists (`json_each`). Full devices, Access and an
+  open-key CLI are unchanged. No invariant changes: channel ids are already plaintext metadata.
 - Pairing can still be phished (ADR-0019), but a scoped approval gives away one channel.
 - The CLI doesn't pair scoped devices. A laptop agent holds the open key by design.
