@@ -208,6 +208,10 @@ holds in memory and sends, and can change the app code it runs. Then:
   so it can tell how many writes happened elsewhere between two of its syncs, not where. It can't make,
   rename or delete channels, approve pairings or subscribe to notifications.
   A modified app on that browser can call the API directly, and gets no more.
+- **Its CLI** can be paired the same way (`jot pair`): it holds a session and that channel's key
+  in an owner-only file, no open key and no Access token. It can ask questions in that channel,
+  which wakes the owner's phone with an empty push, and take secret-field uploads sealed to its
+  own laptop key.
 - **It stays signed in** by default, keeping that channel's key and notes in the browser; the
   approver can make it temporary instead. Signing it out ends its session at once, but it may
   have kept what it already read, and the channel key. For a clean cut, rotate the channel's key

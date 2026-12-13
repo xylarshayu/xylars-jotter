@@ -62,7 +62,7 @@ dies, `age -d -i identity.txt` recovers everything.
   paired by QR gets a Worker-issued device session, approved by an already signed-in device,
   listed and revocable in the app. Amended 2026-12-13, [ADR-0027](adr/0027-scoped-devices.md):
   the approver can limit that session to one open channel, and the device then gets only that
-  channel's key, never the open key.)
+  channel's key, never the open key; `jot pair` pairs a CLI that way.)
 - **`/unfurl`** endpoint fetches OpenGraph/Twitter-card metadata for a URL and returns it to the
   client, which encrypts and stores it with the note. SSRF guard: http(s) only, no private or
   link-local IPs, size and time limits, no stored log of URLs. Never unfurl in locked channels

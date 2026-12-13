@@ -67,6 +67,14 @@ device gets that identity, never the open key, and a session that reaches only t
   (ADR-0014). A normal device stores the identities in IndexedDB where it would keep the open
   key; a temporary one keeps them in memory.
 - **Settings → Devices** shows each device's scope by name and signs it out as before.
+- **`jot pair` pairs a laptop's CLI the same way.** It prints the QR (and the link and code) in
+  the terminal and polls for the approval. It saves the session token, the device id and the
+  channel identities in `device.json` (mode 600) next to `config.json`, and uses the device
+  session from then on. No open key and no Access service token go on that laptop. Its user
+  agent reads `jot CLI`, so the phone offers only single channels for it. If the phone approves
+  every open channel anyway, the CLI signs that session out at once and saves nothing. `jot
+unpair` signs it out and deletes the file and its caches; a revoked or expired session does
+  the same on the next command. A laptop that has the open key refuses `jot pair`.
 
 ## Consequences
 
@@ -84,4 +92,4 @@ device gets that identity, never the open key, and a session that reaches only t
 - The worker filters more, with JSON scope lists (`json_each`). Full devices, Access and an
   open-key CLI are unchanged. No invariant changes: channel ids are already plaintext metadata.
 - Pairing can still be phished (ADR-0019), but a scoped approval gives away one channel.
-- The CLI doesn't pair scoped devices. A laptop agent holds the open key by design.
+- A paired CLI can wake the owner's phone with empty pushes as often as it asks questions.

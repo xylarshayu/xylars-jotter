@@ -26,6 +26,8 @@
   let keepNothing = $state(false)
   const openChannels = $derived(app.shownChannels.filter((c) => c.lock === "open" && c.readable))
   const reachName = $derived(reach ? channelLabel(app.channel(reach)) : "")
+  /** `jot pair` on a laptop takes one channel only; it would sign itself out with more. */
+  const cli = $derived(offer?.agent.startsWith("jot CLI") ?? false)
 
   // A link in the address bar (scanned with the phone's camera app) or from the scanner.
   $effect(() => {
@@ -46,7 +48,7 @@
     else if (r.approved) error = "That pairing was already used. Start again on the new device."
     else {
       offer = r
-      reach = ""
+      reach = r.agent.startsWith("jot CLI") ? (openChannels[0]?.id ?? "") : ""
       keepNothing = false
     }
   }
@@ -159,20 +161,22 @@
         <dd data-testid="offer-place">{offer.place ? `near ${offer.place}` : "unknown"}</dd>
         <dt>Kind</dt>
         <dd data-testid="offer-kind">
-          {offer.temporary || keepNothing
-            ? "Temporary: forgets everything when its tab closes"
-            : "Stays signed in"}
+          {cli
+            ? "A laptop's command line: stays signed in"
+            : offer.temporary || keepNothing
+              ? "Temporary: forgets everything when its tab closes"
+              : "Stays signed in"}
         </dd>
       </dl>
       <label class="line">
         <span>It can reach</span>
         <select class="field" data-testid="offer-reach" bind:value={reach}>
-          <option value="">Every open channel</option>
+          {#if !cli}<option value="">Every open channel</option>{/if}
           {#each openChannels as c (c.id)}<option value={c.id}>Only {channelLabel(c)}</option
             >{/each}
         </select>
       </label>
-      {#if !offer.temporary}
+      {#if !offer.temporary && !cli}
         <label class="line">
           <span>Keep nothing on that device</span>
           <input type="checkbox" class="switch" bind:checked={keepNothing} />
@@ -202,7 +206,7 @@
       {/if}
       <div class="row">
         <button class="btn ghost" disabled={busy} onclick={cancel}>Not me, reject</button>
-        <button class="btn" disabled={busy} onclick={confirm}
+        <button class="btn" disabled={busy || (cli && !reach)} onclick={confirm}
           >{busy ? "Approving…" : "Codes match, approve"}</button
         >
       </div>

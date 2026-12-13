@@ -16,6 +16,23 @@ jot listen --once                              # runs actions listed in ~/.confi
 jot ask "PIN?" --secret pin --json             # the answer arrives as a mode 600 file, deleted after 5 minutes
 ```
 
+## A laptop that reaches one channel
+
+On a laptop that shouldn't hold the open key, such as a work laptop, pair the CLI with your
+phone instead ([ADR-0027](adr/0027-scoped-devices.md)). Configure only the server, then:
+
+```sh
+jot pair      # prints a QR code; on the phone: Settings → Pair a device → Scan code → Only <channel>
+jot list      # that channel only; commands use it when you give no -c
+jot unpair    # signs this laptop out and deletes its key and caches
+```
+
+It keeps a session and that channel's key in `~/.config/jot/device.json` (mode 600), and needs
+no open key and no Access service token. It can add, read, edit, ask (`jot trust add` works as
+on any laptop) and listen, in that channel only. If the phone signs it out or rotates the
+channel's key ([ADR-0028](adr/0028-rotate-a-channel-key.md)), its next command deletes the file
+and says to pair again.
+
 ## The `jot` command on macOS
 
 macOS ships an unrelated `/usr/bin/jot` (BSD), so a bare `jot channels` fails with

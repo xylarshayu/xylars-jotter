@@ -46,19 +46,21 @@ export function agentOf(ua: string): string {
             : /Linux/.test(ua)
               ? "Linux"
               : ""
-  const browser = /Edg(e|A|iOS)?\//.test(ua)
-    ? "Edge"
-    : /OPR\/|Opera/.test(ua)
-      ? "Opera"
-      : /SamsungBrowser/.test(ua)
-        ? "Samsung Internet"
-        : /Firefox\/|FxiOS/.test(ua)
-          ? "Firefox"
-          : /Chrome\/|CriOS/.test(ua)
-            ? "Chrome"
-            : /Safari\//.test(ua)
-              ? "Safari"
-              : ""
+  const browser = /^jot-cli\//.test(ua)
+    ? "jot CLI"
+    : /Edg(e|A|iOS)?\//.test(ua)
+      ? "Edge"
+      : /OPR\/|Opera/.test(ua)
+        ? "Opera"
+        : /SamsungBrowser/.test(ua)
+          ? "Samsung Internet"
+          : /Firefox\/|FxiOS/.test(ua)
+            ? "Firefox"
+            : /Chrome\/|CriOS/.test(ua)
+              ? "Chrome"
+              : /Safari\//.test(ua)
+                ? "Safari"
+                : ""
   if (browser && os) return `${browser} on ${os}`
   if (browser) return browser
   return os ? `A browser on ${os}` : "Unknown browser"
