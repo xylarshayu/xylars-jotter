@@ -82,7 +82,12 @@ async function printNotes(ctx: Context, notes: NoteView[], o: OutputOpts): Promi
 }
 
 export async function resolveChannel(ctx: Context, ref: string | undefined): Promise<ChannelRow> {
-  const r = ref ?? ctx.cfg.defaultChannel
+  let r = ref ?? ctx.cfg.defaultChannel
+  if (!r && ctx.scoped) {
+    // A laptop paired to one channel uses it.
+    const live = [...ctx.nb.replica.channels.values()].filter((c) => c.deletedAt === null)
+    if (live.length === 1) r = live[0]!.id
+  }
   if (!r) throw new CliError("no channel given (-c <name|id>) and no defaultChannel configured")
   const row = await ctx.nb.findChannel(r)
   // Fail closed: never create or guess a channel.

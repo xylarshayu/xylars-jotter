@@ -13,7 +13,10 @@ import { join } from "node:path"
 import { beforeAll, describe, expect, inject, it } from "vitest"
 import {
   Api,
+  approvePairing,
+  approveScopedPairing,
   askStatus,
+  checkPairing,
   Notebook,
   type NoteView,
   type Signer,
@@ -920,5 +923,178 @@ echo "got $(sed -n 's/.*"pin":"\\([^"]*\\)".*/\\1/p' "$1/stdin.json")"
     expect(r.out).not.toContain("JOT_OPEN_KEY")
     expect(r.out).not.toContain(keyFile)
     expect(r.err).toContain("launchctl bootstrap")
+  })
+})
+
+describe("jot pair: a laptop for one channel (ADR-0027)", () => {
+  // The work laptop: its own HOME, no open key, no Access token.
+  const work = mkdtempSync(join(tmpdir(), "jot-cli-work-"))
+  const workEnv = {
+    HOME: work,
+    JOT_OPEN_KEY_FILE: "",
+    JOT_HOST: "synthetic-work",
+    JOT_PAIR_POLL_MS: "50",
+  }
+  const deviceFile = join(work, ".config", "jot", "device.json")
+  const wjot = (args: string[], stdin = "") => jot(args, stdin, workEnv)
+  let desk = ""
+  let p: Phone
+
+  /** Runs `jot pair` on the work laptop; `approve` plays the phone once the link is shown. */
+  async function pairing(approve: (link: string) => Promise<void>) {
+    const err: string[] = []
+    const { io } = makeIo("", workEnv)
+    io.err = (s) => err.push(s)
+    const running = run(["pair"], io)
+    const deadline = Date.now() + 30_000
+    let link: string | undefined
+    while (!(link = err.find((l) => l.includes("/#/pair/")))) {
+      if (Date.now() > deadline) throw new Error("no pairing link")
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    await approve(link)
+    return { code: await running, err: err.join("\n") }
+  }
+
+  const pairDesk = () =>
+    pairing(async (link) => {
+      const offer = await checkPairing(p.nb.api, link)
+      expect(offer.agent).toMatch(/^jot CLI/)
+      await approveScopedPairing(p.nb.api, offer, await p.nb.channelKeys([desk]))
+    })
+
+  beforeAll(async () => {
+    desk = (await ok(["channels", "create", "Desk"])).trim()
+    await ok(["add", "-c", desk, "--no-preview", "synthetic desk note"])
+    await ok(["add", "-c", inbox, "--no-preview", "synthetic agents-only note"])
+    p = await phone("Synthetic phone for pairing")
+  })
+
+  it("refuses a laptop that has the open key", async () => {
+    const r = await jot(["pair"])
+    expect(r.code).toBe(1)
+    expect(r.err).toContain("has the open key")
+  })
+
+  it("takes that channel's key, never the open key, and works in that channel only", async () => {
+    const r = await pairDesk()
+    expect(r.code).toBe(0)
+    expect(r.err).toContain("reaches only #Desk")
+    expect(statSync(deviceFile).mode & 0o777).toBe(0o600)
+    const saved = readFileSync(deviceFile, "utf8")
+    expect(saved).not.toContain(parseIdentity(readFileSync(keyFile, "utf8")))
+    expect(JSON.parse(saved)).toMatchObject({ scope: [desk] })
+    expect((JSON.parse(saved) as { channelKeys: string[] }).channelKeys).toHaveLength(1)
+
+    const list = await wjot(["list", "--json"])
+    expect(list.code).toBe(0)
+    expect(list.out).toContain("synthetic desk note")
+    expect(list.out).not.toContain("agents-only")
+    expect((await wjot(["channels"])).out).not.toContain("Agents")
+    // Its channel is the default; nothing else can be named.
+    const added = await wjot(["add", "--no-preview", "synthetic from the work laptop"])
+    expect(added.code).toBe(0)
+    await p.nb.sync()
+    expect(p.nb.replica.notes.get(added.out.trim())?.channelId).toBe(desk)
+    const elsewhere = await wjot(["add", "-c", inbox, "synthetic stray"])
+    expect(elsewhere.code).toBe(1)
+    expect(elsewhere.err).toContain("no such channel")
+    expect((await wjot(["channels", "create", "Synthetic new"])).code).toBe(1)
+    for (const f of readdirSync(join(work, ".cache", "jot")))
+      expect(readFileSync(join(work, ".cache", "jot", f), "utf8")).not.toContain("agents-only")
+  })
+
+  it("asks in its channel and takes a secret sealed to it", async () => {
+    const err: string[] = []
+    const { io } = makeIo("", workEnv)
+    io.err = (s) => err.push(s)
+    const adding = run(["trust", "add", "--name", "phone"], io)
+    const deadline = Date.now() + 30_000
+    let link: string | undefined
+    while (!(link = err.find((l) => l.includes("/#/trust/")))) {
+      if (Date.now() > deadline) throw new Error("no trust link")
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    const [noteId, mac] = link.split("/#/trust/")[1]!.split(".") as [string, string]
+    await question(p, "synthetic-work")
+    await p.nb.answer(noteId, "trust", {}, p.signer, { macKey: fromBase64Url(mac) })
+    expect(await adding).toBe(0)
+    expect(p.nb.replica.notes.get(noteId)?.channelId).toBe(desk)
+
+    const asking = wjot([
+      "ask",
+      "--secret",
+      "pin:PIN",
+      "--json",
+      "--timeout",
+      "40s",
+      "Synthetic: work PIN please",
+    ])
+    const q = await question(p, "Synthetic: work PIN please")
+    const secretRecipient = await recipientOf(
+      parseIdentity(readFileSync(join(work, ".config", "jot", "laptop-key.txt"), "utf8")),
+    )
+    await p.nb.answer(q.id, "submit", { pin: PIN }, p.signer, { secretRecipient })
+    const r = await asking
+    expect(r.code).toBe(0)
+    const out = JSON.parse(r.out) as { values: { pin: { secretFile: string } } }
+    expect(readFileSync(out.values.pin.secretFile, "utf8")).toBe(PIN)
+  })
+
+  it("forgets everything once the phone signs it out", async () => {
+    const { id } = JSON.parse(readFileSync(deviceFile, "utf8")) as { id: string }
+    await p.nb.api.revokeDevice(id)
+    const r = await wjot(["list"])
+    expect(r.code).toBe(1)
+    expect(r.err).toContain("signed out")
+    expect(existsSync(deviceFile)).toBe(false)
+    expect((await wjot(["list"])).err).toContain("jot pair")
+  })
+
+  it("keeps nothing when the phone approves every open channel", async () => {
+    const r = await pairing(async (link) => {
+      const offer = await checkPairing(p.nb.api, link)
+      await approvePairing(p.nb.api, offer, parseIdentity(readFileSync(keyFile, "utf8")))
+    })
+    expect(r.code).toBe(1)
+    expect(r.err).toContain("one channel only")
+    expect(existsSync(deviceFile)).toBe(false)
+    expect((await p.nb.api.devices()).filter((d) => d.agent.startsWith("jot CLI"))).toEqual([])
+  })
+
+  it("keeps nothing when the key that arrives isn't its channel's", async () => {
+    const r = await pairing(async (link) => {
+      const offer = await checkPairing(p.nb.api, link)
+      const [agents] = await p.nb.channelKeys([inbox])
+      await approveScopedPairing(p.nb.api, offer, [{ id: desk, identity: agents!.identity }])
+    })
+    expect(r.code).toBe(1)
+    expect(r.err).toContain("isn't its channel's")
+    expect(existsSync(deviceFile)).toBe(false)
+    expect((await p.nb.api.devices()).filter((d) => d.agent.startsWith("jot CLI"))).toEqual([])
+  })
+
+  it("unpair signs it out at the server it was paired with", async () => {
+    expect((await pairDesk()).code).toBe(0)
+    const { id } = JSON.parse(readFileSync(deviceFile, "utf8")) as { id: string }
+    const r = await jot(["unpair"], "", { ...workEnv, JOT_SERVER: "http://127.0.0.1:9" })
+    expect(r.code).toBe(0)
+    expect(r.err).toContain("Signed out")
+    expect(existsSync(deviceFile)).toBe(false)
+    expect(readdirSync(join(work, ".cache", "jot")).filter((f) => f.startsWith("replica"))).toEqual(
+      [],
+    )
+    expect((await p.nb.api.devices()).map((d) => d.id)).not.toContain(id)
+  })
+
+  it("unpair signs it out and deletes its key", async () => {
+    expect((await pairDesk()).code).toBe(0)
+    expect((await wjot(["pair"])).err).toContain("already paired")
+    const { id } = JSON.parse(readFileSync(deviceFile, "utf8")) as { id: string }
+    const r = await wjot(["unpair"])
+    expect(r.code).toBe(0)
+    expect(r.err).toContain("Signed out")
+    expect(existsSync(deviceFile)).toBe(false)
+    expect((await p.nb.api.devices()).map((d) => d.id)).not.toContain(id)
   })
 })

@@ -52,7 +52,8 @@ Cloudflare account, jump to the [quick start](#quick-start-local-no-cloudflare-a
 - **A device for one channel.** On a work laptop, approve it for one open channel only. It gets
   that channel's key, never the open key, and the server sends it nothing from other channels: not
   notes, files or names, only a change counter that shows how many writes happened elsewhere
-  ([ADR-0027](docs/adr/0027-scoped-devices.md)). _Rotate key…_ cuts such a device off for good
+  ([ADR-0027](docs/adr/0027-scoped-devices.md)). `jot pair` does the same for a laptop's CLI, and
+  _Rotate key…_ cuts such a device off for good
   ([ADR-0028](docs/adr/0028-rotate-a-channel-key.md)).
 - **Yours to run.** A Worker, D1 and R2 on your own Cloudflare account, with the API behind
   Cloudflare Access (the pairing and paired-device routes sit outside it and check their own tokens,

@@ -948,6 +948,7 @@ describe("pairing and device sessions (ADR-0016, ADR-0019)", () => {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0 Safari/537.36 Edg/142.0",
       ),
     ).toBe("Edge on Windows")
+    expect(agentOf("jot-cli/1 (Macintosh)")).toBe("jot CLI on macOS")
     expect(agentOf("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")).toBe(
       "Firefox on Linux",
     )

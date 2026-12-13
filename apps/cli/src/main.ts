@@ -11,6 +11,7 @@ import * as listener from "./listen.ts"
 import { sweepSecrets } from "./secrets.ts"
 import { CliError, CliExit, Context, type Io, loadConfig, writePrivate } from "./context.ts"
 import { migrate } from "./migrate.ts"
+import { pair, unpair } from "./pair.ts"
 import { writeTree } from "./tree.ts"
 
 const EXPORT_README = `# jot export
@@ -92,6 +93,18 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .description("generate a new account open key (hybrid post-quantum age identity)")
     .option("-o, --output <file>", "write to a file (mode 600) instead of stdout")
     .action(async (o: { output?: string }) => cmd.keygen(io, o.output))
+
+  program
+    .command("pair")
+    .description(
+      "pair this laptop with your phone to reach one open channel: it gets that channel's key " +
+        "and a session, never the open key (ADR-0027)",
+    )
+    .action(async () => pair(io))
+  program
+    .command("unpair")
+    .description("sign this paired laptop out and delete its channel key and caches")
+    .action(async () => unpair(io))
 
   const channels = program
     .command("channels")
