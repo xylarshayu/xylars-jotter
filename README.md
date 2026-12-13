@@ -1,97 +1,262 @@
 # Xylar's Jotter
 
-End-to-end encrypted notes that are as quick to jot into as a chat. Your AI agents can read and
-write some of them, and can never read the rest. You run it on your own Cloudflare account.
+[![CI](https://github.com/xylarshayu/xylars-jotter/actions/workflows/ci.yml/badge.svg)](https://github.com/xylarshayu/xylars-jotter/actions/workflows/ci.yml)
 
-- **Capture like a chat.** Type and press Enter, on your phone or a laptop. Share into it from
-  Android. It works offline.
-- **Open channels** are for notes your agents should see. They read and write them through a CLI,
-  a JSON API and a plain Markdown mirror on disk.
-- **Locked channels** each have their own passphrase, which is never stored. Agents and the
-  server can't read them, though anyone signed in can still add to them without unlocking.
-- **Post-quantum, and no lock-in.** Every note, preview and file is an
-  [age](https://age-encryption.org) file encrypted to hybrid ML-KEM-768 + X25519 keys. If this
-  app disappears, `age -d` still opens everything.
-- **Yours to run.** A Worker, D1 and R2 on your own Cloudflare account, its API behind Cloudflare
-  Access.
-  There is no hosted version and no telemetry. `pnpm provision` sets it up
-  ([DEPLOY.md](DEPLOY.md)).
+End-to-end encrypted notes that are as quick to jot into as a chat: a web app for your phone and
+laptop, a `jot` CLI for scripts and AI agents, and a Cloudflare Worker on your own account that
+only ever stores ciphertext.
 
-It's built for one person per deployment. It is not multi-user, not a sharing or collaboration
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png">
+    <img src="docs/assets/hero-light.png" alt="The web app on a laptop showing an Inbox channel with a chart, text notes and a link preview, and on a phone showing a locked Journal channel asking for its passphrase" width="900">
+  </picture>
+</p>
+
+<p align="center"><sub>The web app on a laptop and on a phone. Every screenshot in this README is the real app running against a local server, with a demo notebook of invented notes.</sub></p>
+
+Notes live in channels. **Open channels** share one key that your devices and agents hold, so
+agents can read and write them. **Locked channels** each have their own passphrase, which is never
+stored: the server and your agents cannot read them, though any signed-in client can still add to
+them without unlocking.
+
+It is built for one person per deployment. It is not multi-user, not a sharing or collaboration
 tool, and it has not had an independent security audit. Read the
 [threat model](docs/threat-model.md) before trusting it with anything.
 
-## Features
+## What you get
 
-- **Web app (PWA)**: feed per channel and across open channels, composer always at hand
-  (Enter sends), search including link previews (their images kept as small thumbnails,
-  [ADR-0020](docs/adr/0020-small-preview-images.md)), in the open channel or all of them, with
-  "Jump to" a result among the notes around it, a menu on right click or long press, channels
-  hidden per device ([ADR-0021](docs/adr/0021-hidden-channels.md)),
-  one-tap copy, files of any type up to 95 MB (images and GIFs inline,
-  [ADR-0017](docs/adr/0017-any-file-attachments.md)), edit/move/delete with history, Android share target, offline outbox, light/dark. A new browser signs in by showing
-  a QR that the phone scans and approves, with no login on that browser. It can be a temporary
-  device that keeps nothing. Settings → Devices signs paired devices out
-  ([ADR-0016](docs/adr/0016-device-pairing.md), [ADR-0019](docs/adr/0019-device-sessions.md)).
-- **Locked channels**: their own passphrase each; append without unlocking; auto-lock after
-  idle time or when the app is hidden; plaintext never stored. Their names are readable with the
-  open key ([ADR-0014](docs/adr/0014-locked-names-readable-with-open-key.md)).
-- **CLI `jot`** for agents and scripts: `add` (with `-f` files), `files`, `list`, `search`, `read`, `edit`, `mv`, `rm`,
-  `channels`, `import`, `previews`, `export`, `mirror`, `migrate`, `unlock`; `--json` output.
-- **Mirror**: open channels as Markdown in `~/jot/notes/`, locked ones as age files in
-  `~/jot/notes-locked/` (both configurable).
+- **Capture like a chat.** Type and press Enter, on your phone or a laptop. Share into it from
+  Android. Notes written offline wait in an outbox and send when you are back online.
+- **Everything is an [age](https://age-encryption.org) file.** Every note, link preview, channel
+  name and attachment is encrypted on the device to hybrid ML-KEM-768 + X25519 keys. If this app
+  disappears, plain `age -d` still opens everything.
+- **Locked channels.** A passphrase per channel, append without unlocking, auto-lock after idle
+  time or when the app is hidden. Locked plaintext is never written to disk, in the browser or by
+  the CLI.
+- **A CLI for agents and scripts.** `jot add`, `list`, `search`, `read`, `edit`, `mv`, `rm`,
+  `files`, `import`, `export` and a one-way Markdown `mirror`, with `--json` output.
+- **Agents can ask, you answer on your phone.** `jot ask` posts buttons, a form or a secret field
+  to a channel. The answer comes back signed by a device that laptop trusts.
+- **Pairing without a login.** A new browser shows a QR code, your phone approves it and sends the
+  open key sealed to that browser. It can be a temporary device that keeps nothing.
+- **Yours to run.** A Worker, D1 and R2 on your own Cloudflare account, with the API behind
+  Cloudflare Access. No hosted version and no telemetry. `pnpm provision` sets it up
+  ([DEPLOY.md](DEPLOY.md)).
 
-## Deploy your own
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/reading-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/reading-light.png">
+    <img src="docs/assets/reading-light.png" alt="A Reading channel with notes that each hold a link and a preview card with title, description and thumbnail" width="820">
+  </picture>
+</p>
 
-See [DEPLOY.md](DEPLOY.md). In short: log in with wrangler, run
-`pnpm provision --host notes.example.com`, set up Cloudflare Access in the dashboard, then run
-`pnpm provision` again with the four values it asks for. It's written so that an agent can follow
-it for you; [AGENTS.md](AGENTS.md) has the rules agents follow in this repository.
+<p align="center"><sub>Link previews are fetched by the Worker, then encrypted on the device like the note itself. Search covers their titles and descriptions too.</sub></p>
 
-## Quickstart (local, no Cloudflare account)
+## Crypto at a glance
 
-Needs Node 24 and pnpm (`corepack enable`). Go `age` v1.3+ is optional (interop tests).
+| Part            | What it is                                                                                                                                                                                     |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| File format     | age v1, written by `age-encryption` 0.3.1 (typage). No homemade primitives.                                                                                                                    |
+| Recipients      | Hybrid ML-KEM-768 + X25519 (`age1pq1…`) only. Each channel has its own identity.                                                                                                               |
+| Server check    | The Worker parses each upload's age header and rejects anything that is not `mlkem768x25519` ciphertext ([ADR-0004](docs/adr/0004-server-rejects-non-pq-ciphertext.md)). It never holds a key. |
+| Open channels   | The channel identity is encrypted to the account open key, which your devices and agents hold.                                                                                                 |
+| Locked channels | The channel identity is an age passphrase file (scrypt, work factor 2^18). The passphrase is read from stdin in the CLI and kept in one tab's memory on the web.                               |
+| Payload         | ChaCha20-Poly1305. age's file key is 128 bits, the one place this falls short of 256-bit symmetric strength; [ADR-0001](docs/adr/0001-everything-is-an-age-file.md) says why that is accepted. |
+| Signed answers  | Ed25519 and ML-DSA-65 together, both checked, from `@noble/curves` and `@noble/post-quantum` ([ADR-0022](docs/adr/0022-actionable-notes.md)).                                                  |
+| Interop         | CI installs Go age 1.3.2 and sets `REQUIRE_AGE_INTEROP=1`, so the interop tests fail instead of skipping when the reference implementation is missing.                                         |
+| Server can see  | Ids, timestamps, sizes, counts, which note is in which channel, and which channels are locked. Not text, links, previews, attachments or channel names.                                        |
+
+The export keeps locked channels encrypted. This is Go age opening one of them, with no `jot`
+involved (demo notebook, invented passphrase typed at the prompt):
+
+```console
+$ jot export backup
+exported 28 open and 7 locked notes to backup
+$ cd backup/locked/01M9QQZH2M1YACDQDTJ6G9P95D
+$ head -2 key.age
+age-encryption.org/v1
+-> scrypt 1VGfiZydeWeZT/nHm/49wA 18
+$ head -2 2026/11/01M8QB35J0DGBZBGK4WPEFS01T.age | cut -c1-48
+age-encryption.org/v1
+-> mlkem768x25519 Ds+qAvy92jC5DZlATxhH+gjHUdyqK8
+$ age -d -i key.age 2026/11/01M8QB35J0DGBZBGK4WPEFS01T.age
+Enter passphrase for identity file "key.age":
+{"v":1,"text":"Synthetic journal entry. Shipped the sync rewrite today. Tired, but the graphs look right.","links":[],"attachments":[]}
+```
+
+## Locked channels and pairing
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-locked-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/phone-locked-light.png">
+        <img src="docs/assets/phone-locked-light.png" alt="A locked Journal channel on a phone: a passphrase field, an Unlock button, and a composer that says the note is added without unlocking">
+      </picture>
+    </td>
+    <td width="33%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-unlocked-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/phone-unlocked-light.png">
+        <img src="docs/assets/phone-unlocked-light.png" alt="The same Journal channel unlocked, showing its notes, including one appended by an agent that cannot read the channel">
+      </picture>
+    </td>
+    <td width="33%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-pairing-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/phone-pairing-light.png">
+        <img src="docs/assets/phone-pairing-light.png" alt="The phone's pairing approval screen with the new device's browser, rough location, a six-digit code and a warning to approve only a device in front of you">
+      </picture>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top"><sub><b>Locked.</b> You can write into the channel without the passphrase. Reading needs it.</sub></td>
+    <td valign="top"><sub><b>Unlocked in this tab only.</b> The last note was appended from the CLI by an agent that can never read it back.</sub></td>
+    <td valign="top"><sub><b>Pairing.</b> The phone shows what is asking, roughly where it is, and a code to compare, with a plain warning about phishing.</sub></td>
+  </tr>
+</table>
+
+The same rules hold in the CLI:
+
+```console
+$ echo 'Synthetic: appended by an agent, which can never read this channel back' | jot add -c Journal
+01M9QRWMS5QPYYJY1ZJ0X72SPQ
+$ jot list -c Journal
+jot: channel is locked; use `jot unlock <channel> list ...`
+$ printf 'maple harbor velvet cobalt 91\n' | jot unlock Journal mirror
+jot: mirror never writes locked plaintext; run it without unlock
+```
+
+## Agents ask, you answer
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-asks-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/phone-asks-light.png">
+  <img align="right" width="250" src="docs/assets/phone-asks-light.png" alt="An Agents channel on a phone with two asks: a deploy form with a region choice, a checkbox and a red Deploy button, and a PIN field marked as encrypted to demo-laptop only">
+</picture>
+
+A script or agent on a laptop can ask a question and wait for the answer:
+
+```console
+$ jot ask -c Agents --no-wait --no-notify \
+    "Merge the dependency update PR? CI is green, 14 packages bumped." \
+    -b Merge -b Hold
+01M9QRN769496VB5SVSA4NRTXB
+$ jot wait 01M9QRN769496VB5SVSA4NRTXB --json | jq .
+{
+  "id": "01M9QRN769496VB5SVSA4NRTXB",
+  "status": "answered",
+  "button": "merge",
+  "label": "Merge",
+  "values": {},
+  "device": "Chrome on Android",
+  "key": "H7C9D-X4E1Y-P2N3B-PMGGS",
+  "at": "2026-12-13T13:14:48.984Z",
+  "trusted": "phone"
+}
+```
+
+Notes are encrypted but not signed, so anything holding the open key could write a fake answer.
+Answers to asks are therefore signed by the answering device, and a laptop accepts one only from
+a device key it pinned by scanning its own QR code (`jot trust add`), for that exact question,
+before it expires. A tap can also run an action, but only one the laptop lists in its own
+`actions.json`, never a command taken from the note. Secret fields are encrypted on the phone to
+that one laptop's key, not to the open key.
+
+Design: [ADR-0022](docs/adr/0022-actionable-notes.md),
+[ADR-0023](docs/adr/0023-action-listener.md), [ADR-0025](docs/adr/0025-secret-fields.md).
+
+<br clear="right">
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph dev["Your devices hold the keys"]
+    pwa["Web app<br/>Svelte 5 PWA"]
+    cli["jot CLI<br/>scripts and agents"]
+  end
+  subgraph cf["Your Cloudflare account stores only ciphertext"]
+    worker["Worker (Hono)<br/>checks the caller, accepts only<br/>hybrid age ciphertext"]
+    d1[("D1<br/>notes, previews,<br/>wrapped keys")]
+    r2[("R2<br/>attachments")]
+    worker --> d1
+    worker --> r2
+  end
+  pwa -- "age files, through Access<br/>or a paired device session" --> worker
+  cli -- "age files, through an<br/>Access service token" --> worker
+```
+
+Encryption and decryption happen only on the left. The Worker checks who is calling and that what
+they upload is post-quantum age ciphertext, and stores it. The web app keeps a ciphertext replica
+and an outbox in IndexedDB, which is what makes it work offline. `jot mirror` can keep a one-way
+copy on a laptop: Markdown for open channels, still-encrypted age files for locked ones.
+
+The reasoning is written down: 26 short [design decisions](docs/adr/) and a
+[threat model](docs/threat-model.md) that goes actor by actor, including a stolen phone, a
+compromised Cloudflare account and a laptop agent with a shell.
+
+## Quick start (local, no Cloudflare account)
+
+Needs Node 24 and pnpm (`corepack enable`). Go `age` 1.3 or newer is optional and only used by
+the interop tests.
 
 ```sh
 pnpm install
-pnpm check                                     # lint, typecheck, test, build everything
-
-# Worker + API + built web app on http://127.0.0.1:8787 (local D1/R2, dev auth)
 pnpm nx build @jot/web
+pnpm nx build @jot/cli
+
+# Worker, API and the built web app on http://127.0.0.1:8787 (local D1 and R2, dev auth)
 node apps/worker/scripts/local-server.mjs 8787 .wrangler/local
 ```
 
-Open http://127.0.0.1:8787 and choose "Create a new key". For hot reload while working on the
-UI, run the Worker (`pnpm --filter @jot/worker migrate:local && pnpm --filter @jot/worker dev`)
-and `pnpm --filter @jot/web dev` (Vite proxies `/api` and `/device-api` to the Worker).
-
-To try pairing locally, open the same address in a second browser (or another browser profile),
-choose "Pair with your phone", and open its "Can't scan?" link in the first one. Dev auth is
-localhost-only, so a real phone can't reach a local server. To see the setup screen of a browser
-that isn't signed in, set the cookie `jot_dev_signed_out=1` for the local address.
-
-CLI against the local server:
+In a second terminal, make a key and a first note with the CLI:
 
 ```sh
-pnpm nx build @jot/cli
 alias jot="node $PWD/apps/cli/dist/jot.mjs"
 export JOT_SERVER=http://127.0.0.1:8787
 jot keygen -o /tmp/jot-open-key.txt && export JOT_OPEN_KEY_FILE=/tmp/jot-open-key.txt
-jot channels create Inbox                      # set "defaultChannel" in the config to skip -c
+jot channels create Inbox
 jot add -c Inbox "a synthetic note https://example.com"
-jot search synthetic --json
-jot add -c Inbox -f report.pdf archive.zip       # any file, up to 95 MB each
+jot search synthetic
+```
+
+Then open http://127.0.0.1:8787, paste the contents of `/tmp/jot-open-key.txt` and choose
+"Use this key". The note is there, with its link preview. The browser and the CLI must use the
+same open key: if you choose "Create a new key" in the browser first, give that key to the CLI
+instead of running `jot keygen`.
+
+Locked channels, from the same terminal:
+
+```sh
+printf 'a synthetic passphrase\n' | jot channels create Vault --locked
+echo "appended without unlocking" | jot add -c Vault
+jot list -c Vault                                                    # refused: the channel is locked
+printf 'a synthetic passphrase\n' | jot unlock Vault list -c Vault   # passphrase on stdin only
+```
+
+More of the CLI:
+
+```sh
+jot add -c Inbox -f report.pdf archive.zip     # any file, up to 95 MB each
 jot files <note-id> -o ~/Downloads             # open channels only; never overwrites
 jot show <note-id>                             # images drawn inline in Ghostty, kitty, WezTerm, iTerm2
-printf 'a synthetic passphrase\n' | jot channels create Vault --locked
-echo "appended without unlocking" | jot add -c <vault-id>   # id from `jot channels`
-printf 'a synthetic passphrase\n' | jot unlock Vault list -c Vault   # passphrase on stdin only
 jot mirror --notes-dir /tmp/notes --locked-dir /tmp/notes-locked
 jot trust add                                  # once per laptop: the phone scans the code
 jot ask "Merge the synthetic PR?" -b Merge -b Hold   # notifies the phone, waits for its answer
 jot listen --once                              # runs actions listed in ~/.config/jot/actions.json
-jot ask "PIN?" --secret pin --json            # the phone's answer arrives as a one-use 600 file
+jot ask "PIN?" --secret pin --json             # the phone's answer arrives as a one-use 600 file
 ```
+
+To try pairing locally, open the same address in a second browser (or another browser profile),
+choose "Pair with your phone", and open its "Can't scan?" link in the first one. Dev auth is
+localhost-only, so a real phone can't reach a local server. For hot reload while working on the
+UI, run the Worker (`pnpm --filter @jot/worker migrate:local && pnpm --filter @jot/worker dev`)
+and `pnpm --filter @jot/web dev` (Vite proxies `/api` and `/device-api` to the Worker).
 
 ### The `jot` command on macOS
 
@@ -107,12 +272,48 @@ chmod +x ~/.local/bin/jot
 command -v jot   # should print ~/.local/bin/jot
 ```
 
-End-to-end tests (Playwright against `wrangler dev`):
+## Deploy your own
+
+See [DEPLOY.md](DEPLOY.md). In short: log in with wrangler, run
+`pnpm provision --host notes.example.com`, set up Cloudflare Access in the dashboard, then run
+`pnpm provision` again with the four values it asks for. It's written so that an agent can follow
+it for you; [AGENTS.md](AGENTS.md) has the rules agents follow in this repository.
+
+## Tests
 
 ```sh
-pnpm --filter @jot/web exec playwright install chromium
-pnpm --filter @jot/web e2e
+pnpm check                                   # lint, typecheck, test and build every project
+pnpm --filter @jot/web exec playwright install chromium   # downloads a browser into your user cache
+pnpm --filter @jot/web e2e                   # Playwright against the local Worker
 ```
+
+There are 187 unit and integration tests (crypto 22, core 30, worker 72, web 13, CLI 50), run
+with vitest, and a Playwright end-to-end suite that drives the built PWA against `wrangler dev`.
+CI runs both on every pull request, with Go age installed so the crypto tests check against the
+reference implementation. The end-to-end suite also reads back everything in IndexedDB, Cache
+Storage and localStorage to check that locked plaintext never lands there.
+
+## Status and limits
+
+This is a working personal tool at v1, with one maintainer. The
+[threat model](docs/threat-model.md) lists the limits in full. The ones that matter most:
+
+- **No independent audit.** The primitives come from `age-encryption` and `@noble/*`; how they
+  are put together here has been reviewed by nobody but the author.
+- **The web app's code is trusted on each load**, like any end-to-end encrypted web app. A
+  compromised Cloudflare account could serve modified code. The CLI and plain `age` do not have
+  this problem.
+- **One person per deployment.** There are no accounts, sharing or collaboration.
+- **The server sees metadata**: counts, sizes, timing, and which note is in which channel.
+- **Appended notes are not authenticated.** Anyone signed in can append to any channel. Only
+  answers to asks are signed.
+- **Signing a device out cannot take back the open key it already has.** There is no in-place
+  open-key rotation yet; `jot migrate` to a fresh deployment is the current answer.
+- **Pairing can be phished** if you approve a code someone sent you. The approval screen is the
+  defence, and it says so.
+- **A locked passphrase is only as strong as you make it.** The wrapped key can be attacked
+  offline at scrypt 2^18 per guess, and the app enforces only an 8 character minimum.
+- **No Markdown rendering in the web app.** Notes are shown as plain text.
 
 ## Layout
 
@@ -123,16 +324,16 @@ pnpm --filter @jot/web e2e
 | `apps/worker`     | Cloudflare Worker (Hono): REST API, D1, R2, link unfurl, static assets                     |
 | `apps/web`        | Svelte 5 + Vite PWA                                                                        |
 | `apps/cli`        | `jot` CLI, mirror, launchd template                                                        |
-| `tools/telegram`  | Telegram export → JSONL converter (Python, standard library)                               |
+| `tools/telegram`  | Telegram export to JSONL converter (Python, standard library)                              |
 | `tools/provision` | `pnpm provision`: creates and deploys your own instance (DEPLOY.md)                        |
 
 ## Docs
 
-- [docs/BRIEF.md](docs/BRIEF.md): the build contract
-- [DEPLOY.md](DEPLOY.md): deploying your own copy to Cloudflare with Access
 - [docs/threat-model.md](docs/threat-model.md): who can learn what
 - [docs/adr/](docs/adr/): design decisions
-- [SECURITY.md](SECURITY.md)
+- [DEPLOY.md](DEPLOY.md): deploying your own copy to Cloudflare with Access
+- [docs/BRIEF.md](docs/BRIEF.md): the build contract
+- [SECURITY.md](SECURITY.md): how to report a vulnerability
 
 ## JSONL import format
 
