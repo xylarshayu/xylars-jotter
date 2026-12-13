@@ -1,0 +1,82 @@
+# ADR-0027: Scoped devices reach one open channel, and hold only its key
+
+Status: accepted (2026-12-13). Amends [ADR-0016](0016-device-pairing.md) and
+[ADR-0019](0019-device-sessions.md).
+
+## Context
+
+The owner wants to use the web app on a company-managed work laptop as a two-way "desk" channel
+with his agents. That laptop has MDM, EDR and a SASE proxy that inspects its web traffic. Today a
+browser paired by QR gets the open key and a session that reads every open channel and every
+channel name (ADR-0014). Hiding channels (ADR-0021) changes only what the screen lists.
+
+The threat is the device and the network around it. Assume the employer sees the browser's
+storage, its memory and its traffic. A TLS-inspecting proxy can also change the app code that
+browser runs. So whatever that browser holds or is sent belongs to the employer, and whatever
+its session can fetch, the employer can fetch.
+
+## Options
+
+1. **Server-side scope only.** The session is limited to one channel, but the device still gets
+   the open key. One bug in the scope checks, a leaked database copy, a Cloudflare compromise or
+   any other device's token, together with that key, exposes every open channel and every
+   name. The key can't be taken back: there is no in-place rotation (ADR-0015), so it would stay
+   valid against everything written later.
+2. **Crypto scope only.** Send a key that opens one channel, with a normal session. The device
+   can't read other channels, but it still downloads their ciphertext and learns how many there
+   are, their sizes, timing and public keys.
+3. **Re-encrypt the channel to a per-device key.** Every note, preview and attachment, and every
+   new write, would need a second copy. The device's view is the whole channel either way, so
+   this protects nothing that the channel's own key doesn't, at much more code.
+4. **Both 1 and 2, using the key each channel already has.** Chosen.
+
+## Decision
+
+**Every channel already has its own hybrid identity (ADR-0001), wrapped to the open key. A scoped
+device gets that identity, never the open key, and a session that reaches only that channel.**
+
+- **Pairing is the same QR flow.** The approval screen adds _It can reach_: every open channel,
+  or one open channel picked from a list (channels hidden on the phone, ADR-0021, aren't listed
+  until shown). For a scoped device, the phone unwraps that
+  channel's identity and seals it (not the open key) to the new device's one-time key. It sends
+  the channel ids with the approval: `POST /pairings/:id/approve {key, scope, temporary}`. The
+  Worker accepts only live open channels of that user, at most 8.
+- **Keeps nothing by default.** Choosing one channel ticks _Keep nothing on that device_
+  (temporary, ADR-0016), which the owner can untick. The approver can make a pairing temporary,
+  never the reverse: the device is temporary if either side asked.
+- **The scope lives on the session.** `devices.scope` holds the channel ids (null: everything).
+  Every `/device-api` route checks it:
+  - `/sync` returns only those channels and their notes. The cursor and `/sync/wait` follow only
+    those rows, so the device can't count or time writes elsewhere. A note moved out of the
+    channel arrives as an empty tombstone, so the device drops its copy.
+  - Notes, previews, history and attachments outside the scope answer 404, as if they didn't
+    exist. A note can't be moved out, and an import `sourceHash` is refused (its duplicate
+    check would otherwise return another channel's row).
+  - It can't create, rename or delete channels, approve pairings, use push or take secret-field
+    uploads. Settings → Devices shows it only itself.
+- **The device reads what the key opens.** The key ring holds channel identities next to (or
+  instead of) the open key, matched by recipient. Notes, previews, attachments and the channel's
+  name open with the channel identity: names are sealed to the channel and the open key
+  (ADR-0014). A normal device stores the identities in IndexedDB where it would keep the open
+  key; a temporary one keeps them in memory.
+- **Settings → Devices** shows each device's scope by name and signs it out as before.
+
+## Consequences
+
+- What the employer can learn is the chosen channel: its notes, files, previews, name and key,
+  and its metadata. Nothing from other channels reaches that browser, and nothing it could get
+  from a copy of the database opens with what it holds. Agents must treat that channel as read
+  by the employer.
+- **Signing it out** stops its session at once. It can't take back the channel key. For a clean
+  cut, such as leaving the job: create a new channel, move the notes into it (moving
+  re-encrypts), delete the old one, and pair again into the new one.
+- The tombstone for a note that left is found from its newest stored version. So a
+  non-temporary scoped device keeps its old copy of a note that left, until it pairs again, in
+  two cases: the note went into a locked channel (the move purges history), or it was edited
+  again in its new channel before the device next synced. It already had that plaintext. A
+  temporary device starts empty each time, so neither applies to the default.
+- The server knows which channels each device reaches (ids are already plaintext metadata).
+- The worker filters more, with JSON scope lists (`json_each`). Full devices, Access and the CLI
+  are unchanged. No invariant changes: channel ids are already plaintext metadata.
+- Pairing can still be phished (ADR-0019), but a scoped approval gives away one channel.
+- The CLI doesn't pair scoped devices. A laptop agent holds the open key by design.

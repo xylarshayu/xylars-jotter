@@ -5,6 +5,7 @@ import {
   Api,
   ApiError,
   approvePairing,
+  approveScopedPairing,
   type ChannelRow,
   type DumpRow,
   type DumpTable,
@@ -26,7 +27,7 @@ import {
 } from "@jot/core"
 import { PAGE_BYTES } from "../src/api.ts"
 import { agentOf, sourceOf } from "../src/sessions.ts"
-import { CryptoError, encryptTo, generateKeyPair, toBase64 } from "@jot/crypto"
+import { CryptoError, encryptTo, generateKeyPair, recipientOf, toBase64 } from "@jot/crypto"
 
 // Synthetic data only. Low scrypt work factor keeps tests fast.
 const PASS = "synthetic-passphrase-for-tests-only"
@@ -729,7 +730,7 @@ describe("pairing and device sessions (ADR-0016, ADR-0019)", () => {
     const device = api(paired.token)
     expect(await device.me()).toEqual({
       userId: "u_dev",
-      device: { id: paired.device.id, temporary: false },
+      device: { id: paired.device.id, temporary: false, scope: null },
     })
     expect((await device.sync(0, { limit: 1 })).cursor).toBe(before)
     await expect(device.dump("notes")).rejects.toMatchObject({ status: 404 })
@@ -955,4 +956,241 @@ describe("pairing and device sessions (ADR-0016, ADR-0019)", () => {
     expect(sourceOf("2001:db8::")).toBe("2001:db8:0:0")
     expect(sourceOf("203.0.113.7")).toBe("203.0.113.7")
   })
+})
+
+describe("scoped devices (ADR-0027)", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM pairings"),
+      env.DB.prepare("DELETE FROM devices"),
+    ])
+  })
+
+  /** An account with a channel for the device, one it must never see, and a locked one. */
+  async function account() {
+    const { nb, open } = await notebook()
+    const desk = await nb.createChannel({ name: "Desk", lock: "open" })
+    const other = await nb.createChannel({ name: "Elsewhere", lock: "open" })
+    const vault = await nb.createChannel({
+      name: "Vault",
+      lock: "locked",
+      passphrase: PASS,
+      scryptLogN: LOG_N,
+    })
+    const inDesk = await nb.addNote(desk.id, "synthetic desk note")
+    const elsewhere = await nb.addNote(other.id, "synthetic private note")
+    return { nb, open, desk, other, vault, inDesk, elsewhere }
+  }
+
+  /** Pairs a device to some channels only, approved by the (dev) Access session. */
+  async function pairScoped(
+    nb: Notebook,
+    ids: string[],
+    opts: { asks?: boolean; temporary?: boolean } = {},
+  ) {
+    const laptop = await startPairing(api(), "http://localhost", { temporary: !!opts.asks })
+    const offer = await checkPairing(api(), laptop.link)
+    await approveScopedPairing(api(), offer, await nb.channelKeys(ids), {
+      temporary: opts.temporary,
+    })
+    const paired = (await receivePairing(api(), laptop))!
+    const device = new Notebook({ api: api(paired.token) })
+    await device.keys.setChannelKeys(paired.channelKeys)
+    return { ...paired, api: api(paired.token), nb: device }
+  }
+
+  const sealed = (recipient: string, text: string) =>
+    sealNoteBody(recipient, { v: 1, text, links: [], attachments: [] })
+
+  it("hands over the channel's own key, never the open key, and syncs only that channel", async () => {
+    const { nb, open, desk, other, inDesk } = await account()
+    const dev = await pairScoped(nb, [desk.id])
+    expect(dev.key).toBeNull()
+    expect(dev.channelKeys).toHaveLength(1)
+    expect(dev.channelKeys[0]).not.toBe(open.identity)
+    expect(await recipientOf(dev.channelKeys[0]!)).toBe(desk.recipient)
+    expect(dev.device).toMatchObject({ scope: [desk.id], temporary: false, current: true })
+    expect(await dev.api.me()).toEqual({
+      userId: "u_dev",
+      device: { id: dev.device.id, temporary: false, scope: [desk.id] },
+    })
+
+    // The Worker sends that channel's row and notes, nothing else.
+    const page = await dev.api.sync(0, { count: true })
+    expect(page.channels.map((c) => c.id)).toEqual([desk.id])
+    expect(page.notes.map((n) => n.channelId)).toEqual([desk.id])
+    expect(page.remaining).toBe(1)
+
+    await dev.nb.sync()
+    expect(dev.nb.keys.scoped).toBe(true)
+    expect(await dev.nb.channelViews()).toMatchObject([
+      { id: desk.id, name: "Desk", readable: true },
+    ])
+    expect((await dev.nb.notes()).map((n) => n.id)).toEqual([inDesk.id])
+    expect((await dev.nb.search("synthetic")).map((n) => n.id)).toEqual([inDesk.id])
+    // It can't read the other channel even if handed its row: it has no key for it.
+    dev.nb.replica.apply({ channels: [other], notes: [] })
+    expect((await dev.nb.channelViews()).find((v) => v.id === other.id)?.readable).toBe(false)
+
+    // Within its channel it writes like any device.
+    const added = await dev.nb.addNote(desk.id, "synthetic note from the scoped device")
+    await nb.sync()
+    expect((await nb.notes(desk.id)).map((n) => n.id)).toContain(added.id)
+  })
+
+  it("counts and waits on its own channel's changes, not the account's", async () => {
+    const { nb, desk, other } = await account()
+    const dev = await pairScoped(nb, [desk.id])
+    const { cursor } = await dev.api.sync(0)
+    const head = await env.DB.prepare("SELECT seq FROM users WHERE id = 'u_dev'").first<{
+      seq: number
+    }>()
+    expect(cursor).toBeLessThan(head!.seq)
+
+    await nb.addNote(other.id, "synthetic change elsewhere")
+    expect(await dev.api.waitForChange(cursor, { timeoutS: 0 })).toBe(cursor)
+    const quiet = await dev.api.sync(cursor)
+    expect(quiet).toMatchObject({ cursor, channels: [], notes: [] })
+
+    const n = await nb.addNote(desk.id, "synthetic change in the channel")
+    const next = await dev.api.waitForChange(cursor, { timeoutS: 0 })
+    expect(next).toBeGreaterThan(cursor)
+    expect((await dev.api.sync(cursor)).notes.map((r) => r.id)).toEqual([n.id])
+  })
+
+  it("answers 404 outside its channel and can't reach past it", async () => {
+    const { nb, desk, other, inDesk, elsewhere } = await account()
+    const dev = await pairScoped(nb, [desk.id])
+    const a = dev.api
+    const notFound = { status: 404 }
+    const body = await sealed(desk.recipient, "synthetic")
+    await expect(a.versions(elsewhere.id)).rejects.toMatchObject(notFound)
+    await expect(a.updateNote(elsewhere.id, { baseVersion: 1, body })).rejects.toMatchObject(
+      notFound,
+    )
+    await expect(a.updatePreview(elsewhere.id, null)).rejects.toMatchObject(notFound)
+    await expect(a.deleteNote(elsewhere.id)).rejects.toMatchObject(notFound)
+    await expect(
+      a.createNote({ id: newId(), channelId: other.id, body: await sealed(other.recipient, "x") }),
+    ).rejects.toMatchObject({ status: 404, code: "channel_not_found" })
+    // A note id taken elsewhere says so, and no more.
+    await expect(
+      a.createNote({ id: elsewhere.id, channelId: desk.id, body }),
+    ).rejects.toMatchObject({ status: 409, code: "note_exists" })
+    // Import's duplicate check would answer from any channel.
+    await expect(
+      a.createNote({ id: newId(), channelId: desk.id, body, sourceHash: "a".repeat(64) }),
+    ).rejects.toMatchObject({ status: 403, code: "scoped_device" })
+    // No moving a note out.
+    await expect(
+      a.updateNote(inDesk.id, {
+        baseVersion: 1,
+        channelId: other.id,
+        body: await sealed(other.recipient, "x"),
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "channel_not_found" })
+
+    // Files: another channel's are not there, and their ids are taken.
+    const ref = await nb.addAttachment(other.id, new Uint8Array([1, 2, 3]), "image/png", {
+      name: "synthetic.png",
+    })
+    await nb.addNote(other.id, "synthetic note with a file", { attachments: [ref] })
+    expect(await api().downloadAttachment(ref.id)).toBeInstanceOf(Uint8Array)
+    await expect(a.downloadAttachment(ref.id)).rejects.toMatchObject(notFound)
+    await expect(
+      a.uploadAttachment(ref.id, desk.id, await encryptTo(desk.recipient, "x")),
+    ).rejects.toMatchObject({ status: 409 })
+
+    // Not for it: channels, pairing, other devices, notifications, taking a secret.
+    const scoped = { status: 403, code: "scoped_device" }
+    await expect(
+      a.createChannel(
+        (await newChannel({ name: "New", lock: "open", openRecipient: nb.keys.openRecipient! }))
+          .request,
+      ),
+    ).rejects.toMatchObject(scoped)
+    await expect(a.updateChannel(desk.id, { name: desk.name })).rejects.toMatchObject(scoped)
+    await expect(a.deleteChannel(desk.id)).rejects.toMatchObject(scoped)
+    const laptop = await startPairing(stranger(), "http://localhost", { temporary: false })
+    await expect(a.getPairing(laptop.id)).rejects.toMatchObject(scoped)
+    await expect(
+      approvePairing(a, laptop, (await generateKeyPair()).identity),
+    ).rejects.toMatchObject(scoped)
+    await expect(a.pushNotify()).rejects.toMatchObject(scoped)
+    await expect(a.takeSecret(newId())).rejects.toMatchObject(scoped)
+    const full = await pairFull()
+    expect((await a.devices()).map((d) => d.id)).toEqual([dev.device.id])
+    await expect(a.revokeDevice(full.device.id)).rejects.toMatchObject(scoped)
+    expect((await api().devices()).find((d) => d.id === dev.device.id)?.scope).toEqual([desk.id])
+    // It can sign itself out.
+    await a.revokeDevice(dev.device.id)
+    await expect(a.me()).rejects.toMatchObject({ code: "session_revoked" })
+  })
+
+  it("drops a note moved out of its channel, and doesn't learn where it went", async () => {
+    const { nb, desk, other, inDesk } = await account()
+    const dev = await pairScoped(nb, [desk.id])
+    await dev.nb.sync()
+    const { cursor } = await dev.api.sync(0)
+    await nb.editNote(inDesk.id, "synthetic second draft")
+    await nb.moveNote(inDesk.id, other.id)
+
+    const page = await dev.api.sync(cursor)
+    expect(page.channels.map((c) => c.id)).toEqual([desk.id])
+    expect(page.notes).toHaveLength(1)
+    expect(page.notes[0]).toMatchObject({
+      id: inDesk.id,
+      channelId: desk.id,
+      body: "",
+      preview: null,
+      size: 0,
+    })
+    expect(page.notes[0]!.deletedAt).not.toBeNull()
+    await dev.nb.sync()
+    expect(await dev.nb.notes()).toEqual([])
+    // Gone from its channel, the note and its history are out of reach.
+    await expect(dev.api.versions(inDesk.id)).rejects.toMatchObject({ status: 404 })
+    // Once moved on, later changes elsewhere don't reach it at all.
+    const after = page.cursor
+    await nb.editNote(inDesk.id, "synthetic third draft")
+    expect((await dev.api.sync(after)).notes).toEqual([])
+    expect(await dev.api.waitForChange(after, { timeoutS: 0 })).toBe(after)
+  })
+
+  it("takes only live open channels; the approver can make it temporary, never the reverse", async () => {
+    const { nb, desk, other, vault } = await account()
+    const laptop = await startPairing(api(), "http://localhost", { temporary: false })
+    const offer = await checkPairing(api(), laptop.link)
+    const any = (await generateKeyPair()).identity
+    for (const id of [vault.id, newId()]) {
+      await expect(
+        approveScopedPairing(api(), offer, [{ id, identity: any }]),
+      ).rejects.toMatchObject({ status: 422, code: "scope_not_open" })
+    }
+    await expect(
+      api().approvePairing(offer.id, {
+        key: toBase64(await encryptTo(offer.recipient, any)),
+        scope: Array.from({ length: 9 }, () => newId()),
+      }),
+    ).rejects.toMatchObject({ status: 400 })
+    await expect(nb.channelKeys([vault.id])).rejects.toBeInstanceOf(LockedError)
+
+    const two = await pairScoped(nb, [desk.id, other.id, desk.id], { temporary: true })
+    expect(two.device).toMatchObject({ temporary: true, scope: [desk.id, other.id] })
+    expect(two.channelKeys).toHaveLength(3)
+    const asked = await pairScoped(nb, [desk.id], { asks: true, temporary: false })
+    expect(asked.device.temporary).toBe(true)
+  })
+
+  /** A device paired with the open key, as before ADR-0027. */
+  async function pairFull() {
+    const open = await generateKeyPair()
+    const laptop = await startPairing(api(), "http://localhost", { temporary: false })
+    await approvePairing(api(), await checkPairing(api(), laptop.link), open.identity)
+    return (await receivePairing(api(), laptop))!
+  }
+
+  /** A browser that isn't signed in to anything. */
+  const stranger = () =>
+    new Api({ baseUrl: "http://localhost", fetch: (i, init) => SELF.fetch(i as string, init) })
 })

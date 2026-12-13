@@ -19,6 +19,7 @@ import {
 import { isHybridAgeFile, isPassphraseAgeFile } from "./age.ts"
 import type { AppEnv } from "./env.ts"
 import { b64decode, type C, hexToB64, HttpError, parse } from "./http.ts"
+import { notScoped } from "./sessions.ts"
 import { unfurl, UnfurlError } from "./unfurl.ts"
 
 const ID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/
@@ -102,15 +103,70 @@ function bump(c: C) {
 
 const SEQ = "(SELECT seq FROM users WHERE id = ?1)"
 
+/* ------------------------- scoped devices ------------------------- */
+
+/**
+ * A scoped device's channel ids as JSON, for `json_each`, or null when the request reaches every
+ * channel (Access, the CLI, a full device). ADR-0027.
+ */
+const scopeJson = (c: C): string | null => {
+  const scope = c.get("device")?.scope
+  return scope ? JSON.stringify(scope) : null
+}
+
+const inScope = (c: C, channelId: string) => {
+  const scope = c.get("device")?.scope
+  return !scope || scope.includes(channelId)
+}
+
+/** `col` is one of the channels in the JSON list bound as parameter `p`. */
+const IN_SCOPE = (col: string, p: string) => `${col} IN (SELECT value FROM json_each(${p}))`
+
+/**
+ * Notes that left the scope with their latest change: the newest stored version is in the scope
+ * but the note is now elsewhere. A scoped device gets them as empty tombstones, so it drops its
+ * copy. Changes after that, in the other channel, no longer match.
+ */
+const LEFT_SCOPE = (p: string) => `SELECT v.note_id FROM note_versions v
+  WHERE v.user_id = ?1 AND ${IN_SCOPE("v.channel_id", p)}
+    AND v.version = (SELECT max(w.version) FROM note_versions w
+                     WHERE w.user_id = ?1 AND w.note_id = v.note_id)`
+
+/**
+ * The newest change a scoped device may see: its channels' rows and their notes. Each channel costs
+ * one index lookup (notes_by_channel), so the long poll stays cheap. A note moved out bumps its old
+ * channel's row too, so moves show here as well.
+ */
+const SCOPED_HEAD = `SELECT max(s) AS seq FROM (
+  SELECT (SELECT max(seq) FROM notes WHERE user_id = ?1 AND channel_id = j.value) AS s
+    FROM json_each(?2) j
+  UNION ALL SELECT max(seq) FROM channels WHERE user_id = ?1 AND ${IN_SCOPE("id", "?2")})`
+
+/** The change counter this request may see: the account's, or a scoped device's own. */
+function headStmt(c: C) {
+  const scope = scopeJson(c)
+  return scope
+    ? c.env.DB.prepare(SCOPED_HEAD).bind(c.get("userId"), scope)
+    : c.env.DB.prepare("SELECT seq FROM users WHERE id = ?").bind(c.get("userId"))
+}
+
+/** A channel, if this request may reach it. */
 async function getChannel(c: C, id: string): Promise<ChannelDb | null> {
-  return c.env.DB.prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE user_id = ? AND id = ?`)
-    .bind(c.get("userId"), id)
+  return c.env.DB.prepare(
+    `SELECT ${CHANNEL_COLS} FROM channels WHERE user_id = ?1 AND id = ?2
+     AND (?3 IS NULL OR ${IN_SCOPE("id", "?3")})`,
+  )
+    .bind(c.get("userId"), id, scopeJson(c))
     .first<ChannelDb>()
 }
 
-async function getNote(c: C, id: string): Promise<NoteDb | null> {
-  return c.env.DB.prepare(`SELECT ${NOTE_COLS} FROM notes WHERE user_id = ? AND id = ?`)
-    .bind(c.get("userId"), id)
+/** A note, if this request may reach its channel. With `anyChannel`, whatever its channel. */
+async function getNote(c: C, id: string, anyChannel = false): Promise<NoteDb | null> {
+  return c.env.DB.prepare(
+    `SELECT ${NOTE_COLS} FROM notes WHERE user_id = ?1 AND id = ?2
+     AND (?3 IS NULL OR ${IN_SCOPE("channel_id", "?3")})`,
+  )
+    .bind(c.get("userId"), id, anyChannel ? null : scopeJson(c))
     .first<NoteDb>()
 }
 
@@ -167,47 +223,73 @@ type Paged<T> = T & { upto: number }
  * running total of `bytes` reaches PAGE_BYTES. SQLite reads only the row headers to add up the
  * sizes, and only the selected rows in full. All arguments are constants from this file.
  */
-function pageSql(cols: string, table: string, order: string, bytes: string): string {
+function pageSql(cols: string, table: string, order: string, bytes: string, where = ""): string {
   return `SELECT ${cols}, p.upto FROM ${table} t JOIN (
     SELECT k, upto FROM (
       SELECT k, size, SUM(size) OVER (ORDER BY o) AS upto FROM (
         SELECT rowid AS k, ${order} AS o, ${bytes} AS size FROM ${table}
-        WHERE user_id = ?1 AND ${order} > ?2 ORDER BY ${order} LIMIT ?3))
+        WHERE user_id = ?1 AND ${order} > ?2 ${where} ORDER BY ${order} LIMIT ?3))
     WHERE upto - size < ${PAGE_BYTES}) p ON t.rowid = p.k
   ORDER BY t.${order}`
 }
+
+/** Notes a scoped device syncs: its channels' notes and those that just left them (?4). */
+const SCOPED_NOTES = `AND (${IN_SCOPE("channel_id", "?4")} OR id IN (${LEFT_SCOPE("?4")}))`
+const NOTE_PAGE = pageSql(NOTE_COLS, "notes", "seq", NOTE_BYTES)
+const SCOPED_NOTE_PAGE = pageSql(NOTE_COLS, "notes", "seq", NOTE_BYTES, SCOPED_NOTES)
+
+/** What a scoped device gets for a note that left its channels: no content, just gone. */
+const tombstone = (r: NoteDb, channelId: string): NoteRow => ({
+  id: r.id,
+  channelId,
+  version: r.version,
+  body: "",
+  preview: null,
+  size: 0,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+  deletedAt: r.deleted_at ?? r.updated_at,
+  seq: r.seq,
+})
 
 api.get("/sync", async (c) => {
   const since = Math.max(0, Number(c.req.query("since") ?? 0) | 0)
   const limit = Math.min(1000, Math.max(1, Number(c.req.query("limit") ?? 500) | 0))
   const count = c.req.query("count") === "1"
   const uid = c.get("userId")
+  const scope = scopeJson(c)
+  // A scoped device (ADR-0027) sees only its channels: their rows, their notes, and a change
+  // counter made of those alone, so it can't count or time writes elsewhere.
+  const notesWhere = scope ? `AND ${IN_SCOPE("channel_id", "?3")}` : ""
   // One batch = one consistent snapshot. `count` (a first sync's progress) reads only the index.
   const [user, channels, notes, remaining] = await c.env.DB.batch([
-    c.env.DB.prepare("SELECT seq FROM users WHERE id = ?").bind(uid),
+    headStmt(c),
     c.env.DB.prepare(
-      `SELECT ${CHANNEL_COLS} FROM channels WHERE user_id = ? AND seq > ? ORDER BY seq`,
-    ).bind(uid, since),
-    c.env.DB.prepare(pageSql(NOTE_COLS, "notes", "seq", NOTE_BYTES)).bind(uid, since, limit + 1),
+      `SELECT ${CHANNEL_COLS} FROM channels WHERE user_id = ?1 AND seq > ?2
+       AND (?3 IS NULL OR ${IN_SCOPE("id", "?3")}) ORDER BY seq`,
+    ).bind(uid, since, scope),
+    scope
+      ? c.env.DB.prepare(SCOPED_NOTE_PAGE).bind(uid, since, limit + 1, scope)
+      : c.env.DB.prepare(NOTE_PAGE).bind(uid, since, limit + 1),
     ...(count
       ? [
-          c.env.DB.prepare("SELECT count(*) AS n FROM notes WHERE user_id = ? AND seq > ?").bind(
-            uid,
-            since,
-          ),
+          c.env.DB.prepare(
+            `SELECT count(*) AS n FROM notes WHERE user_id = ?1 AND seq > ?2 ${notesWhere}`,
+          ).bind(uid, since, ...(scope ? [scope] : [])),
         ]
       : []),
   ])
-  const head = (user!.results[0] as { seq: number } | undefined)?.seq ?? 0
+  const head = (user!.results[0] as { seq: number | null } | undefined)?.seq ?? 0
   const noteRows = notes!.results as unknown as Paged<NoteDb>[]
   const page = noteRows.slice(0, limit)
   const more = noteRows.length > limit || (page.at(-1)?.upto ?? 0) >= PAGE_BYTES
   const cursor = more ? page[page.length - 1]!.seq : Math.max(head, since)
+  const first = c.get("device")?.scope?.[0]
   return c.json({
     channels: (channels!.results as unknown as ChannelDb[])
       .filter((r) => r.seq <= cursor)
       .map(channelOut),
-    notes: page.map(noteOut),
+    notes: page.map((r) => (first && !inScope(c, r.channel_id) ? tombstone(r, first) : noteOut(r))),
     cursor,
     more,
     ...(remaining && { remaining: (remaining.results[0] as { n: number }).n }),
@@ -226,11 +308,11 @@ api.get("/sync/wait", async (c) => {
   const since = Math.max(0, Number(c.req.query("since") ?? 0) | 0)
   const timeoutMs =
     Math.min(WAIT_MAX_S, Math.max(0, Number(c.req.query("timeout") ?? WAIT_MAX_S) || 0)) * 1000
-  const stmt = c.env.DB.prepare("SELECT seq FROM users WHERE id = ?").bind(c.get("userId"))
+  const stmt = headStmt(c)
   const end = Date.now() + timeoutMs
   const signal = c.req.raw.signal as AbortSignal | undefined
   for (;;) {
-    const seq = (await stmt.first<{ seq: number }>())?.seq ?? 0
+    const seq = (await stmt.first<{ seq: number | null }>())?.seq ?? 0
     if (seq > since) return c.json({ seq })
     const left = end - Date.now()
     if (left <= 0 || signal?.aborted) return c.json({ seq: since })
@@ -241,6 +323,7 @@ api.get("/sync/wait", async (c) => {
 /* ----------------------------- channels ----------------------------- */
 
 api.post("/channels", async (c) => {
+  notScoped(c)
   const req = await parse(c, CreateChannel)
   const wrapped = b64decode(req.wrappedKey)
   // Fail closed: the wrapping must match the declared lock kind.
@@ -261,6 +344,7 @@ api.post("/channels", async (c) => {
 })
 
 api.patch("/channels/:id", async (c) => {
+  notScoped(c)
   const id = param(c, "id")
   const req = await parse(c, UpdateChannel)
   const ch = await liveChannel(c, id)
@@ -289,6 +373,7 @@ api.patch("/channels/:id", async (c) => {
 })
 
 api.delete("/channels/:id", async (c) => {
+  notScoped(c)
   const id = param(c, "id")
   await liveChannel(c, id)
   const live = await c.env.DB.prepare(
@@ -311,11 +396,13 @@ api.delete("/channels/:id", async (c) => {
 api.post("/notes", async (c) => {
   const req = await parse(c, CreateNote)
   const uid = c.get("userId")
+  // Import's duplicate check would hand back a note from any channel.
+  if (req.sourceHash) notScoped(c)
   await liveChannel(c, req.channelId)
   const body = hybridBlob(req.body, MAX_NOTE_BYTES, "body")
   const preview = req.preview ? hybridBlob(req.preview, MAX_PREVIEW_BYTES, "preview") : null
   // Idempotency: by note id (outbox retries) and by import source hash.
-  const existing = await getNote(c, req.id)
+  const existing = await getNote(c, req.id, true)
   if (existing) {
     if (existing.channel_id !== req.channelId) throw new HttpError(409, "note_exists")
     return c.json({ note: noteOut(existing), duplicate: true })
@@ -379,6 +466,16 @@ api.put("/notes/:id", async (c) => {
       ).bind(uid, id, req.baseVersion),
     )
   }
+  if (target.id !== note.channel_id) {
+    // A move also bumps the channel it left, so a device scoped to that channel (ADR-0027) wakes
+    // and drops the note.
+    stmts.push(
+      c.env.DB.prepare(`UPDATE channels SET seq = ${SEQ} WHERE user_id = ?1 AND id = ?2`).bind(
+        uid,
+        note.channel_id,
+      ),
+    )
+  }
   stmts.push(
     c.env.DB.prepare(
       `UPDATE notes SET channel_id = ?3, version = version + 1, body = ?4, preview = ${keepPreview ? "preview" : "?5"}, size = ?6, updated_at = ?7, seq = ${SEQ}
@@ -387,7 +484,7 @@ api.put("/notes/:id", async (c) => {
   )
   const results = await c.env.DB.batch(stmts)
   if (results[results.length - 1]!.meta.changes !== 1) throw new HttpError(409, "version_conflict")
-  return c.json(noteOut((await getNote(c, id))!))
+  return c.json(noteOut((await getNote(c, id, true))!))
 })
 
 api.put("/notes/:id/preview", async (c) => {
@@ -429,10 +526,15 @@ api.delete("/notes/:id", async (c) => {
 
 api.get("/notes/:id/versions", async (c) => {
   const id = param(c, "id")
+  const scope = scopeJson(c)
+  // A scoped device sees the history of its channels' notes, and only the versions kept there.
+  if (scope && !(await getNote(c, id))) throw new HttpError(404, "note_not_found")
   const rows = await c.env.DB.prepare(
-    `SELECT version, channel_id, ${hex("body")}, created_at FROM note_versions WHERE user_id = ? AND note_id = ? ORDER BY version`,
+    `SELECT version, channel_id, ${hex("body")}, created_at FROM note_versions
+     WHERE user_id = ?1 AND note_id = ?2 AND (?3 IS NULL OR ${IN_SCOPE("channel_id", "?3")})
+     ORDER BY version`,
   )
-    .bind(c.get("userId"), id)
+    .bind(c.get("userId"), id, scope)
     .all<{ version: number; channel_id: string; body: Hex; created_at: number }>()
   return c.json(
     rows.results.map((r) => ({
@@ -512,6 +614,8 @@ api.put("/attachments/:id", async (c) => {
   )
     .bind(uid, id)
     .first<{ id: string; channel_id: string; size: number; created_at: number }>()
+  // The same id in a channel this device can't reach is taken, and says no more than that.
+  if (existing && !inScope(c, existing.channel_id)) throw new HttpError(409, "attachment_exists")
   if (existing)
     return c.json({
       id,
@@ -531,6 +635,15 @@ api.put("/attachments/:id", async (c) => {
 
 api.get("/attachments/:id", async (c) => {
   const id = param(c, "id")
+  const scope = scopeJson(c)
+  if (scope) {
+    const row = await c.env.DB.prepare(
+      `SELECT 1 AS x FROM attachments WHERE user_id = ?1 AND id = ?2 AND ${IN_SCOPE("channel_id", "?3")}`,
+    )
+      .bind(c.get("userId"), id, scope)
+      .first()
+    if (!row) throw new HttpError(404, "attachment_not_found")
+  }
   const obj = await c.env.FILES.get(r2key(c.get("userId"), id))
   if (!obj) throw new HttpError(404, "attachment_not_found")
   return new Response(obj.body, {

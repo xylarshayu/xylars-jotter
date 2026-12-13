@@ -276,6 +276,21 @@ export class Notebook {
     return name
   }
 
+  /**
+   * Some open channels' own identities, for pairing a device to those channels only (ADR-0027).
+   * Throws unless each is a live open channel this device can read.
+   */
+  async channelKeys(ids: readonly string[]): Promise<{ id: string; identity: AgeIdentity }[]> {
+    const out: { id: string; identity: AgeIdentity }[] = []
+    for (const id of ids) {
+      const row = this.channel(id)
+      const identity = isOpenChannel(row) ? await this.keys.identityFor(row) : undefined
+      if (!identity) throw new LockedError("not an open channel")
+      out.push({ id, identity })
+    }
+    return out
+  }
+
   /** The channel name if it is sealed to the open key, else null. */
   async #openKeyName(row: ChannelRow): Promise<string | null> {
     const key = this.keys.openIdentity

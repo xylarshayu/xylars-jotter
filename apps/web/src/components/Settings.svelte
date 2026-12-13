@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app } from "../lib/app.svelte.ts"
+  import { app, channelLabel } from "../lib/app.svelte.ts"
   import Devices from "./Devices.svelte"
   import { HIDE_CHOICES, IDLE_CHOICES, type EnterMode, type Theme } from "../lib/settings.ts"
   import type { PushState } from "../lib/push.ts"
@@ -11,7 +11,7 @@
   let push = $state<PushState | null>(null)
   let pushBusy = $state(false)
   $effect(() => {
-    if (!app.temporary) void app.pushState().then((s) => (push = s))
+    if (!app.temporary && !app.scoped) void app.pushState().then((s) => (push = s))
   })
 
   async function togglePush() {
@@ -79,7 +79,7 @@
     </p>
   </section>
 
-  {#if !app.temporary && push !== null}
+  {#if !app.temporary && !app.scoped && push !== null}
     <section data-testid="notifications">
       <h2>Notifications</h2>
       {#if push === "on" || push === "off"}
@@ -147,9 +147,11 @@
   <section>
     <h2>Import and export</h2>
     <div class="row">
-      <button class="btn ghost" disabled={importing} onclick={() => importInput?.click()}
-        >{importing ? "Importing…" : "Import JSONL"}</button
-      >
+      {#if !app.scoped}
+        <button class="btn ghost" disabled={importing} onclick={() => importInput?.click()}
+          >{importing ? "Importing…" : "Import JSONL"}</button
+        >
+      {/if}
       <button class="btn ghost" onclick={() => app.exportJsonl()}>Export open notes (JSONL)</button>
     </div>
     <input
@@ -169,11 +171,18 @@
 
   <section>
     <h2>This device</h2>
-    <p class="hint">
-      Open key (public part): <code class="wrap"
-        >{app.openRecipient.slice(0, 24)}…{app.openRecipient.slice(-8)}</code
-      >
-    </p>
+    {#if app.scoped}
+      <p class="hint" data-testid="scoped-note">
+        Reaches only: <b>{app.channels.map((c) => channelLabel(c)).join(", ")}</b>. This device
+        holds that channel's key, not your open key, and the server sends it nothing else.
+      </p>
+    {:else}
+      <p class="hint">
+        Open key (public part): <code class="wrap"
+          >{app.openRecipient.slice(0, 24)}…{app.openRecipient.slice(-8)}</code
+        >
+      </p>
+    {/if}
     {#if app.temporary}
       <p class="hint warn" data-testid="temporary-note">
         Temporary device: nothing is saved in this browser. Closing the tab, or {app.settings
@@ -186,19 +195,19 @@
           >Forget and sign out</button
         >
       </div>
-    {:else}
+    {:else if !app.scoped}
       <a class="btn ghost" href="#/pair">Pair a device</a>
       <p class="hint">
-        Signs a new device in and sends it your open key. A device with the open key reads every
-        open channel; on a borrowed computer, choose Temporary device there first.
+        Signs a new device in, with every open channel or just one. On a borrowed or work computer,
+        give it just the channel it needs, and keep nothing there.
       </p>
     {/if}
     {#if app.temporary}
       <!-- forgetting is above -->
     {:else if confirmForget}
       <p class="hint warn">
-        This signs this browser out and removes the open key and every local copy from it. Notes
-        waiting to upload ({app.pending}) will be lost. Your notes on the server are not affected.
+        This signs this browser out and removes its keys and every local copy from it. Notes waiting
+        to upload ({app.pending}) will be lost. Your notes on the server are not affected.
       </p>
       <div class="row">
         <button class="btn ghost" onclick={() => (confirmForget = false)}>Cancel</button>
@@ -211,7 +220,7 @@
     {/if}
   </section>
 
-  {#if !app.temporary}<Devices />{/if}
+  {#if !app.temporary && !app.scoped}<Devices />{/if}
 </div>
 
 <style>

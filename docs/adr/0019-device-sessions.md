@@ -1,7 +1,8 @@
 # ADR-0019: Pairing signs the new device in (device sessions)
 
 Status: accepted (2026-11-14). Amends [ADR-0010](0010-auth-config.md) and
-[ADR-0016](0016-device-pairing.md).
+[ADR-0016](0016-device-pairing.md). Amended by [ADR-0027](0027-scoped-devices.md): a device
+session can be limited to some open channels.
 
 ## Context
 

@@ -44,7 +44,9 @@
   {#if mode === "menu"}
     <div class="row">
       <!-- Names are sealed to the open key too, so a locked channel can be renamed while locked. -->
-      <button class="btn ghost" onclick={() => start("rename")}>Rename</button>
+      {#if !app.scoped}
+        <button class="btn ghost" onclick={() => start("rename")}>Rename</button>
+      {/if}
       {#if channel.lock !== "open"}
         {#if channel.unlocked}
           <button class="btn ghost" onclick={() => start("passphrase")}>Change passphrase</button>
@@ -56,7 +58,9 @@
       {:else}
         <button class="btn ghost" onclick={() => app.setHidden(channel.id, true)}>Hide</button>
       {/if}
-      <button class="btn ghost danger" onclick={() => start("delete")}>Delete channel</button>
+      {#if !app.scoped}
+        <button class="btn ghost danger" onclick={() => start("delete")}>Delete channel</button>
+      {/if}
     </div>
     <p class="hint">
       {channel.lock === "open"

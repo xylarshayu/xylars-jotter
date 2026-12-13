@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte"
   import type { DeviceRow } from "@jot/core"
-  import { app } from "../lib/app.svelte.ts"
+  import { app, channelLabel } from "../lib/app.svelte.ts"
   import { dayLabel, timeLabel } from "../lib/dates.ts"
 
   let devices = $state.raw<DeviceRow[] | null>(null)
@@ -42,6 +42,8 @@
             <span
               >{d.agent}{#if d.current}<b class="tag">This device</b>{/if}{#if d.temporary}<b
                   class="tag">Temporary</b
+                >{/if}{#if d.scope}<b class="tag" data-testid="device-scope"
+                  >Only {d.scope.map((id) => channelLabel(app.channel(id))).join(", ")}</b
                 >{/if}</span
             >
             <span class="hint">{d.place ? `${d.place} · ` : ""}last used {seen(d.lastSeenAt)}</span>
@@ -65,8 +67,9 @@
   <p class="hint">
     Devices you paired by QR. Signing one out stops it reaching your notes, and it deletes its copy
     and key the next time it connects. If it may already have been copied, also move your open notes
-    to new channels (see the threat model). Browsers signed in through Cloudflare Access, and the
-    CLI, aren't listed: end those in Cloudflare Zero Trust → My Team → Users.
+    to new channels (see the threat model); for a device that had one channel, just that channel's
+    notes. Browsers signed in through Cloudflare Access, and the CLI, aren't listed: end those in
+    Cloudflare Zero Trust → My Team → Users.
   </p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </section>

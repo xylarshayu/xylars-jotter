@@ -1,7 +1,8 @@
 /**
  * Holds decrypted channel identities in memory only.
  *
- * - Open channels: unwrapped with the account open key.
+ * - Open channels: unwrapped with the account open key, or, on a device paired to some channels
+ *   only (ADR-0027), given as they are: that device never holds the open key.
  * - Locked channels: unwrapped with a passphrase that is used once and dropped.
  *
  * Fail closed: a channel is only ever treated as open if the server says
@@ -51,6 +52,8 @@ export class KeyRing {
   #openRecipient: AgeRecipient | undefined
   #open = new Map<string, AgeIdentity>()
   #unlocked = new Map<string, AgeIdentity>()
+  /** A scoped device's channel identities, by their recipient (ADR-0027). */
+  #given = new Map<AgeRecipient, AgeIdentity>()
   #listeners = new Set<(channelId: string | null) => void>()
 
   async setOpenKey(identity: AgeIdentity | undefined): Promise<void> {
@@ -61,6 +64,31 @@ export class KeyRing {
 
   get hasOpenKey(): boolean {
     return this.#openIdentity !== undefined
+  }
+
+  /**
+   * Sets the channel identities a scoped device was given in place of the open key (ADR-0027).
+   * Each one reads only the open channel whose recipient it matches.
+   */
+  async setChannelKeys(identities: readonly AgeIdentity[]): Promise<void> {
+    const given = new Map<AgeRecipient, AgeIdentity>()
+    for (const i of identities) given.set(await recipientOf(i), i.trim())
+    this.#given = given
+  }
+
+  /** The identities set with setChannelKeys, for keeping them on a non-temporary device. */
+  get channelKeys(): AgeIdentity[] {
+    return [...this.#given.values()]
+  }
+
+  /** True on a device that holds some channels' keys and not the open key (ADR-0027). */
+  get scoped(): boolean {
+    return this.#openIdentity === undefined && this.#given.size > 0
+  }
+
+  /** True once there is anything to read with: the open key or a scoped device's channel keys. */
+  get hasKeys(): boolean {
+    return this.#openIdentity !== undefined || this.#given.size > 0
   }
 
   get openRecipient(): AgeRecipient | undefined {
@@ -76,7 +104,10 @@ export class KeyRing {
   async identityFor(row: ChannelRow): Promise<AgeIdentity | undefined> {
     const unlocked = this.#unlocked.get(row.id)
     if (unlocked) return unlocked
-    if (!isOpenChannel(row) || !this.#openIdentity) return undefined
+    if (!isOpenChannel(row)) return undefined
+    const given = this.#given.get(row.recipient)
+    if (given) return given
+    if (!this.#openIdentity) return undefined
     const cached = this.#open.get(row.id)
     if (cached) return cached
     try {
@@ -119,6 +150,7 @@ export class KeyRing {
   /** Forget everything, including the open key. */
   clear(): void {
     this.#open.clear()
+    this.#given.clear()
     this.#unlocked.clear()
     this.#openIdentity = undefined
     this.#openRecipient = undefined

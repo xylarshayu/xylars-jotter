@@ -8,7 +8,7 @@ import { Hono } from "hono"
 import { z } from "zod"
 import type { AppEnv, Env } from "./env.ts"
 import { type C, HttpError, parse } from "./http.ts"
-import { notTemporary } from "./sessions.ts"
+import { notScoped, notTemporary } from "./sessions.ts"
 
 /** Subscriptions kept per user; the oldest go first (a reinstalled browser leaves one behind). */
 export const MAX_SUBSCRIPTIONS = 20
@@ -122,9 +122,14 @@ async function needVapid(c: C): Promise<Vapid> {
 
 export const push = new Hono<AppEnv>()
 
-push.get("/push", async (c) => c.json({ key: (await vapid(c.env))?.public ?? null }))
+// A scoped device (ADR-0027) gets no pushes: they would tell it when questions are asked elsewhere.
+push.get("/push", async (c) => {
+  notScoped(c)
+  return c.json({ key: (await vapid(c.env))?.public ?? null })
+})
 
 push.put("/push/subscriptions", async (c) => {
+  notScoped(c)
   notTemporary(c)
   await needVapid(c)
   const { endpoint } = await parse(c, Subscription)
@@ -150,6 +155,7 @@ push.put("/push/subscriptions", async (c) => {
 })
 
 push.delete("/push/subscriptions", async (c) => {
+  notScoped(c)
   const { endpoint } = await parse(c, Subscription)
   await c.env.DB.prepare("DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?")
     .bind(c.get("userId"), endpoint)
@@ -158,6 +164,7 @@ push.delete("/push/subscriptions", async (c) => {
 })
 
 push.post("/push/notify", async (c) => {
+  notScoped(c)
   notTemporary(c)
   const v = await needVapid(c)
   const { ttl = DEFAULT_TTL_S } = await parse(c, Notify)
