@@ -58,7 +58,8 @@ One note per line; idempotent by `source_id`; channels must exist (import never 
 
 `jot import notes.jsonl --dry-run` validates first. Attachment paths are relative to the file.
 Import fetches link previews for notes in open channels (`--no-previews` to skip). `jot previews`
-fills in the ones still missing ([ADR-0013](adr/0013-cli-previews.md)), and
-`jot previews --shrink` shrinks stored preview images that are too large
-([ADR-0020](adr/0020-small-preview-images.md)). Telegram exports:
+fills in the ones still missing ([ADR-0013](adr/0013-cli-previews.md)), and replaces a stored
+preview that only names its site, such as "X"
+([ADR-0029](adr/0029-x-posts-and-blank-previews.md)). `jot previews --shrink` shrinks stored
+preview images that are too large ([ADR-0020](adr/0020-small-preview-images.md)). Telegram exports:
 [tools/telegram](../tools/telegram/README.md).

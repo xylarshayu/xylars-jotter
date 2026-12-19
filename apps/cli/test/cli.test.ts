@@ -89,13 +89,15 @@ async function reader(server: string, key: string): Promise<Notebook> {
 
 // The Worker's unfurl endpoint refuses local addresses, so previews are stubbed with synthetic
 // data. A URL containing "bare" unfurls to nothing (no title or description); one containing
-// "big" comes with an image over MAX_PREVIEW_IMAGE.
+// "wall" to the site's name alone; one containing "big" comes with an image over
+// MAX_PREVIEW_IMAGE.
 const unfurled: string[] = []
 beforeAll(async () => {
   bigImage = await noisePng()
   vi.spyOn(Api.prototype, "unfurl").mockImplementation(async (url: string) => {
     unfurled.push(url)
     if (url.includes("bare")) return { url }
+    if (url.includes("wall")) return { url, title: "Example", site: "example.com" }
     const path = new URL(url).pathname.slice(1)
     return {
       url,
@@ -591,6 +593,47 @@ describe("jot", () => {
       expect(unfurled).toEqual(["https://example.com/sealed"])
       const notes = await listed(vault, PASS + "\n")
       expect(notes.find((n) => n.text === "preview synthetic 4")!.previews).toHaveLength(1)
+    })
+
+    it("a blank preview isn't stored, and previews fetches a stored one again (ADR-0029)", async () => {
+      await ok(["channels", "create", "Walls"])
+      // The site's name alone is not a preview.
+      await ok(["add", "-c", "Walls", "synthetic https://example.com/wall-new"])
+      expect((await listed("Walls"))[0]!.previews).toEqual([])
+
+      // Previews stored before that rule: two blank ones and a real one.
+      const nb = await reader(inject("serverUrl"), keyFile)
+      const walls = (await nb.findChannel("Walls"))!
+      const stored = async (path: string, title: string, description?: string) => {
+        const url = `https://example.com/${path}`
+        const id = (await nb.addNote(walls.id, `synthetic ${path} ${url}`)).id
+        await nb.setPreviews(id, [
+          { url, title, site: "example.com", ...(description ? { description } : {}) },
+        ])
+        return id
+      }
+      const back = await stored("back", "Example")
+      const gone = await stored("wall-gone", "Example")
+      const kept = await stored("kept", "Synthetic kept", "synthetic description kept")
+      await nb.flush()
+
+      unfurled.length = 0
+      expect(JSON.parse(await ok(["previews", "-c", "Walls", "--json"]))).toEqual({
+        checked: 3,
+        found: 1,
+        remaining: 0,
+      })
+      expect(unfurled.sort()).toEqual([
+        "https://example.com/back",
+        "https://example.com/wall-gone",
+        "https://example.com/wall-new",
+      ])
+      const after = await reader(inject("serverUrl"), keyFile)
+      const previews = async (id: string) =>
+        (await after.noteView(after.replica.notes.get(id)!))!.previews.map((p) => p.title)
+      expect(await previews(back)).toEqual(["Synthetic title back"])
+      expect(await previews(gone)).toEqual([]) // still blank: removed, not kept as a preview
+      expect(await previews(kept)).toEqual(["Synthetic kept"])
     })
   })
 

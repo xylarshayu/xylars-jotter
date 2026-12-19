@@ -344,7 +344,7 @@ function build(io: Io, session: Session, ctxs: Context[]): Command {
     .command("previews")
     .description("fetch missing link previews (all open channels by default)")
     .option("-c, --channel <channel>", "one channel, by name or id")
-    .option("--missing", "only notes with links but no previews (default)")
+    .option("--missing", "only notes with links and no preview, or a blank one (default)")
     .option("--refresh", "also re-fetch notes that already have previews")
     .option("--shrink", "shrink stored preview images that are too large; fetches nothing")
     .option("--locked", "allow a locked channel given with -c (needs `jot unlock`)")

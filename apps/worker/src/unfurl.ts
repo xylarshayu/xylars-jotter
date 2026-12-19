@@ -5,6 +5,7 @@
  * - No IP-literal hosts at all, and no local/internal names.
  * - Redirects followed manually (max 3), each hop re-checked.
  * - Time limit and size limits; HTML and raster images only.
+ * - A link to an X post is read from X's oEmbed endpoint, under the same guard (ADR-0029).
  * - Nothing is logged or stored. The client shrinks a large image (ADR-0020) and encrypts the
  *   result.
  */
@@ -207,8 +208,78 @@ export interface UnfurlResult {
   image?: string
 }
 
+/*
+ * X posts (ADR-0029). X's pages carry no preview tags for a client it doesn't recognise, so a
+ * post is read from X's documented oEmbed endpoint, which needs no login and has no image.
+ */
+
+const X_OEMBED = "https://publish.x.com/oembed"
+const MAX_OEMBED = 64 * 1024
+const X_HOSTS = new Set([
+  "x.com",
+  "www.x.com",
+  "mobile.x.com",
+  "twitter.com",
+  "www.twitter.com",
+  "mobile.twitter.com",
+])
+
+/** The plain address of the post a URL points at (no query string), or undefined. */
+function xPost(u: URL): string | undefined {
+  if (!X_HOSTS.has(u.hostname)) return undefined
+  const m = /^\/(?:(\w{1,15})|i\/web)\/status(?:es)?\/(\d{1,20})(?:\/|$)/.exec(u.pathname)
+  return m ? `https://x.com/${m[1] ?? "i"}/status/${m[2]}` : undefined
+}
+
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
+
+/** Undefined, or a throw, means "no preview from oEmbed": the caller reads the page instead. */
+async function unfurlXPost(
+  post: string,
+  url: URL,
+  signal: AbortSignal,
+): Promise<UnfurlResult | undefined> {
+  const { res } = await guardedFetch(
+    `${X_OEMBED}?url=${encodeURIComponent(post)}&omit_script=1`,
+    "application/json",
+    signal,
+  )
+  if (!(res.headers.get("content-type") ?? "").toLowerCase().includes("application/json")) {
+    await res.body?.cancel()
+    return undefined
+  }
+  const body = new TextDecoder().decode(await readLimited(res, MAX_OEMBED, false))
+  const data = JSON.parse(body) as Record<string, unknown> | null
+  if (typeof data !== "object" || data === null) return undefined
+  const name = clean(str(data.author_name), 100)
+  if (!name) return undefined
+  const handle = /^https:\/\/(?:x|twitter)\.com\/(\w{1,15})\/?$/.exec(
+    str(data.author_url) ?? "",
+  )?.[1]
+  const out: UnfurlResult = {
+    url: url.toString(),
+    title: handle ? `${name} (@${handle}) on X` : `${name} on X`,
+    site: clean(str(data.provider_name), 100) ?? "X",
+  }
+  // The post's text is the first paragraph of the embed markup. Tags are dropped before
+  // entities are decoded, so text that only looks like a tag stays text.
+  const text = /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(str(data.html) ?? "")?.[1]
+  const description = clean(
+    decodeEntities(text?.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "")),
+    1000,
+  )
+  if (description) out.description = description
+  return out
+}
+
 export async function unfurl(raw: string): Promise<UnfurlResult> {
   const signal = AbortSignal.timeout(TIMEOUT_MS)
+  const start = checkUrl(raw)
+  const post = xPost(start)
+  if (post) {
+    const fromX = await unfurlXPost(post, start, signal).catch(() => undefined)
+    if (fromX) return fromX
+  }
   let res: Response
   let url: URL
   try {
