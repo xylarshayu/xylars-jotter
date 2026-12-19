@@ -1,6 +1,7 @@
 # ADR-0013: CLI import fetches previews for open channels; `jot previews` backfills
 
-Status: accepted (2026-11-14)
+Status: accepted (2026-11-14). Amended by [ADR-0029](0029-x-posts-and-blank-previews.md): a
+stored preview that only names its site counts as missing.
 
 ## Context
 

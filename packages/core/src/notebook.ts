@@ -54,7 +54,7 @@ import type {
   UpdateNote,
 } from "./model.ts"
 import { Ask as AskSchema, MAX_ATTACHMENT_PLAIN_BYTES } from "./model.ts"
-import { fitPreviewImage, type ImageShrinker } from "./previews.ts"
+import { fitPreviewImage, type ImageShrinker, isBlankPreview } from "./previews.ts"
 import { PENDING_SEQ, Replica } from "./replica.ts"
 import { search } from "./search.ts"
 
@@ -904,7 +904,7 @@ export class Notebook {
     for (const url of links.slice(0, 3)) {
       try {
         const u = await fitPreviewImage(await this.api.unfurl(url), this.#shrinkImage)
-        if (u.title || u.description || u.image) items.push(u)
+        if (!isBlankPreview(u)) items.push(u)
       } catch {
         /* previews are best effort */
       }

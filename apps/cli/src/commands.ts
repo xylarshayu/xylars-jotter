@@ -5,6 +5,7 @@ import {
   type ChannelRow,
   type ChannelView,
   fitPreviewImage,
+  isBlankPreview,
   type ImportLine,
   isOpenChannel,
   MAX_ATTACHMENT_PLAIN_BYTES,
@@ -489,11 +490,21 @@ async function updatePreviews<T>(
   return { checked, found }
 }
 
-/** Fetches and stores link previews. Best effort: a link that fails is skipped. */
-function fillPreviews(ctx: Context, notes: Pick<NoteView, "id" | "links">[]) {
+/** A stored preview that says nothing (ADR-0029): `jot previews` fetches it again. */
+const hasBlankPreview = (n: Pick<NoteView, "previews">) => n.previews.some(isBlankPreview)
+
+/**
+ * Fetches and stores link previews. Best effort: a link that fails is skipped, and the note keeps
+ * what it had, unless all it had was blank: that is removed.
+ */
+function fillPreviews(
+  ctx: Context,
+  notes: (Pick<NoteView, "id" | "links"> & Partial<Pick<NoteView, "previews">>)[],
+) {
   return updatePreviews(ctx, notes, async (n) => {
     const items = await ctx.nb.fetchPreviews(n.links)
-    if (items.length) await ctx.nb.setPreviews(n.id, items)
+    const onlyBlank = Boolean(n.previews?.length) && n.previews!.every(isBlankPreview)
+    if (items.length || onlyBlank) await ctx.nb.setPreviews(n.id, items)
     return items.length > 0
   })
 }
@@ -511,7 +522,8 @@ function shrinkPreviews(ctx: Context, notes: NoteView[]) {
 }
 
 /**
- * `jot previews`: backfills link previews. Without -c it covers every open channel.
+ * `jot previews`: backfills link previews, for notes with links and no preview or a blank one
+ * (ADR-0029). Without -c it covers every open channel.
  * A locked channel needs an explicit -c, --locked and `jot unlock` (previews send
  * the links to the server's unfurl endpoint, so locked channels are opt-in only).
  * With --shrink it fetches nothing: it re-seals stored previews whose images are too large, and
@@ -551,7 +563,8 @@ export async function previewsCmd(
   if (!(limit > 0)) throw new CliError("--limit must be a positive number")
   const wanted = opts.shrink
     ? hasLargeImage
-    : (n: NoteView) => n.links.length > 0 && (opts.refresh || !n.previews.length)
+    : (n: NoteView) =>
+        n.links.length > 0 && (opts.refresh || !n.previews.length || hasBlankPreview(n))
   const todo: NoteView[] = []
   for (const ch of channels)
     for (const n of await ctx.nb.notes(ch.id)) if (!n.pending && wanted(n)) todo.push(n)

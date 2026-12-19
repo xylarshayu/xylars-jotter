@@ -66,7 +66,9 @@ dies, `age -d -i identity.txt` recovers everything.
 - **`/unfurl`** endpoint fetches OpenGraph/Twitter-card metadata for a URL and returns it to the
   client, which encrypts and stores it with the note. SSRF guard: http(s) only, no private or
   link-local IPs, size and time limits, no stored log of URLs. Never unfurl in locked channels
-  unless the user taps "fetch preview".
+  unless the user taps "fetch preview". (Amended 2026-12-20,
+  [ADR-0029](adr/0029-x-posts-and-blank-previews.md): a link to an X post is read from X's
+  oEmbed endpoint under the same guard, and a result that only names the site isn't stored.)
 - **Web app (PWA):** local-first. IndexedDB copy of decrypted-open data, outbox for offline
   writes, sync by cursor. Search is client-side over decrypted text **including link preview
   title/description/site**. Locked channels are searchable only while unlocked, and their

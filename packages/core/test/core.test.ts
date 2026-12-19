@@ -6,6 +6,7 @@ import {
   ChannelRow,
   extractLinks,
   fitPreviewImage,
+  isBlankPreview,
   isOpenChannel,
   KeyRing,
   MAX_PREVIEW_IMAGE,
@@ -336,5 +337,53 @@ describe("preview images (ADR-0020)", () => {
     expect(parseImageDataUrl(small)).toEqual({ mime: "image/webp", base64: "AAAA" })
     expect(parseImageDataUrl("data:text/html;base64,AAAA")).toBeUndefined()
     expect(parseImageDataUrl("https://example.com/a.png")).toBeUndefined()
+  })
+})
+
+describe("blank previews (ADR-0029)", () => {
+  const url = "https://example.com/synthetic/page"
+
+  it("a preview with nothing in it, or only the site's name, is blank", () => {
+    for (const p of [
+      { url },
+      { url, site: "example.com" },
+      { url, title: "  " },
+      { url, title: "Example", site: "example.com" },
+      { url, title: "example.com" },
+      { url: "https://www.example.com/a", title: "Example.com" },
+      { url, title: "Synthetic Site", site: "Synthetic Site" },
+      // What a page built by scripts gives: the bare document title.
+      { url: "https://x.com/synthetic_user/status/1000000000000000001", title: "X", site: "x.com" },
+      { url: "not a url", title: "Site", site: "site" },
+    ])
+      expect(isBlankPreview(p), JSON.stringify(p)).toBe(true)
+  })
+
+  it("anything more is a preview", () => {
+    for (const p of [
+      { url, title: "A synthetic article" },
+      { url, title: "Example", description: "A synthetic description" },
+      { url, title: "Example", image: "data:image/webp;base64,AAAA" },
+      { url, description: "A synthetic description" },
+      { url, title: "Example pages", site: "Example" },
+      { url: "not a url", title: "Synthetic" },
+      // A word that happens to be the host's last label is a title, not the site's name.
+      { url: "https://synthetic.example/", title: "Example" },
+    ])
+      expect(isBlankPreview(p), JSON.stringify(p)).toBe(false)
+  })
+
+  it("fetchPreviews leaves blank results out", async () => {
+    const api = new Api({ baseUrl: "http://test.invalid" })
+    api.unfurl = async (link: string) =>
+      link.endsWith("/wall")
+        ? { url: link, title: "Example", site: "example.com" }
+        : { url: link, title: "A synthetic article", site: "example.com" }
+    const nb = new Notebook({ api })
+    expect(
+      await nb.fetchPreviews(["https://example.com/wall", "https://example.com/article"]),
+    ).toEqual([
+      { url: "https://example.com/article", title: "A synthetic article", site: "example.com" },
+    ])
   })
 })

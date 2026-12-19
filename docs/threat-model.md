@@ -49,7 +49,10 @@ Can learn:
 - URLs sent to `/api/unfurl` while they are fetched. The web app and the CLI (`add`, `import`,
   `previews`) ask for previews automatically in open channels only. In locked channels they do so
   only on an explicit request: tapping "Fetch preview", or `--preview`/`--locked` under
-  `jot unlock`. The Worker doesn't store or log them.
+  `jot unlock`. The Worker doesn't store or log them. Each URL also reaches the site it points
+  at, from Cloudflare's network, not the device's. A link to an X post is asked of X's oEmbed
+  endpoint (`publish.x.com`) without its query string, and of the page only if that fails
+  ([ADR-0029](adr/0029-x-posts-and-blank-previews.md)).
 
 - When a device pairs: a pairing's timing and its one-time public key. For each paired device,
   its browser family, OS, city (from Cloudflare's geolocation) and when it was last used. It

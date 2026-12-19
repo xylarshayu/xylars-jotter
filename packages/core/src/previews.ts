@@ -48,3 +48,24 @@ export async function fitPreviewImage(
   const smaller = await shrink?.(image, MAX_PREVIEW_IMAGE).catch(() => undefined)
   return smaller && smaller.length <= MAX_PREVIEW_IMAGE ? { ...rest, image: smaller } : rest
 }
+
+/**
+ * Whether a preview says nothing the link doesn't (ADR-0029): no description, no image, and a
+ * title that is missing or only names the site, such as "X" for x.com. That is what a login wall
+ * or a page built by scripts gives. Such a preview isn't stored, and `jot previews` treats a
+ * stored one as missing.
+ */
+export function isBlankPreview(item: PreviewItem): boolean {
+  if (item.description || item.image) return false
+  const title = item.title?.trim().toLowerCase()
+  if (!title) return true
+  let host = ""
+  try {
+    host = new URL(item.url).hostname.replace(/^www\./, "")
+  } catch {
+    /* not a URL: only the site name is compared */
+  }
+  // The host's labels, without the last: "x" for x.com, never "com".
+  const labels = host.split(".").slice(0, -1)
+  return [item.site?.trim().toLowerCase(), host, ...labels].includes(title)
+}
