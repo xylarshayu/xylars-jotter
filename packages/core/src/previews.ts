@@ -65,5 +65,7 @@ export function isBlankPreview(item: PreviewItem): boolean {
   } catch {
     /* not a URL: only the site name is compared */
   }
-  return [item.site?.trim().toLowerCase(), host, ...host.split(".")].includes(title)
+  // The host's labels, without the last: "x" for x.com, never "com".
+  const labels = host.split(".").slice(0, -1)
+  return [item.site?.trim().toLowerCase(), host, ...labels].includes(title)
 }

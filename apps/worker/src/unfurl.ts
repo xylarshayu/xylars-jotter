@@ -283,7 +283,8 @@ export async function unfurl(raw: string): Promise<UnfurlResult> {
   let res: Response
   let url: URL
   try {
-    ;({ res, url } = await guardedFetch(raw, "text/html,application/xhtml+xml", signal))
+    // For an X post the page is asked for by its plain address too: no query string goes to X.
+    ;({ res, url } = await guardedFetch(post ?? raw, "text/html,application/xhtml+xml", signal))
   } catch (e) {
     if (e instanceof UnfurlError) throw e
     throw new UnfurlError("fetch_failed")

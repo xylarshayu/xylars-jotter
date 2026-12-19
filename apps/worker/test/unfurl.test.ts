@@ -261,6 +261,24 @@ describe("unfurl", () => {
       ])
     })
 
+    it("asks for the page by the post's plain address too, when it falls back", async () => {
+      const seen = serve({
+        "https://x.com/jack/status/20": () => html(`<title>Synthetic page</title>`),
+      })
+      const r = await unfurl(
+        "https://mobile.twitter.com/jack/status/20?s=20&t=synthetic-share-token",
+      )
+      expect(r).toEqual({
+        url: "https://x.com/jack/status/20",
+        title: "Synthetic page",
+        site: "x.com",
+      })
+      expect(seen.map((q) => q.url)).toEqual([
+        oembed("https://x.com/jack/status/20"),
+        "https://x.com/jack/status/20",
+      ])
+    })
+
     it.each([
       "https://x.com/jack",
       "https://x.com/jack/with_replies",

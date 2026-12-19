@@ -33,12 +33,12 @@ JSON with the author's name and address, and the post's text as embed markup. It
   still names itself honestly.
 - **Only the post's plain address is sent**: `https://x.com/<name>/status/<id>`. The query
   string of the saved link, which can hold a share token that names the account that shared it,
-  stays out of the request. The preview's `url` is the link as it was saved.
-- **If oEmbed fails for any reason, the page is fetched as before.** That gives nothing today,
-  and will work again if X brings the tags back.
+  stays out of every request. The preview's `url` is the link as it was saved.
+- **If oEmbed fails for any reason, the page is fetched as before**, by that plain address. That
+  gives nothing today, and will work again if X brings the tags back.
 - **A blank preview is no preview.** `isBlankPreview` in `@jot/core`: no description, no image,
   and a title that is missing or only names the site (the site name, the host, or a label of the
-  host: "X" for `x.com`). `fetchPreviews` leaves such a result out, so nothing is stored and the
+  host other than its last: "X" for `x.com`). `fetchPreviews` leaves such a result out, so nothing is stored and the
   app still offers "Fetch preview". The Worker keeps returning what it found; the client decides
   what is worth storing, as it already did for a result with no title.
 - **`jot previews` treats a stored blank preview as missing** and fetches that note again,

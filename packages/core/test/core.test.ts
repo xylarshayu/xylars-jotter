@@ -367,6 +367,8 @@ describe("blank previews (ADR-0029)", () => {
       { url, description: "A synthetic description" },
       { url, title: "Example pages", site: "Example" },
       { url: "not a url", title: "Synthetic" },
+      // A word that happens to be the host's last label is a title, not the site's name.
+      { url: "https://synthetic.example/", title: "Example" },
     ])
       expect(isBlankPreview(p), JSON.stringify(p)).toBe(false)
   })
